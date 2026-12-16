@@ -76,17 +76,12 @@ impl FsMutation {
         }
 
         // 3. Virtual environment activation hooks
-        if path_str.ends_with("/bin/activate")
+        path_str.ends_with("/bin/activate")
             || path_str.ends_with("/bin/activate.sh")
             || path_str.ends_with("/bin/activate.csh")
             || path_str.ends_with("/bin/activate.fish")
             || path_str.ends_with("/Scripts/activate.bat")
             || path_str.ends_with("/Scripts/Activate.ps1")
-        {
-            return true;
-        }
-
-        false
     }
 }
 
