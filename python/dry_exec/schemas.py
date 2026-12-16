@@ -2,7 +2,7 @@
 
 from enum import Enum
 from typing import Any, Dict, List, Set
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, field_validator
 from dry_exec.exceptions import SchemaViolationError
 
 
@@ -26,7 +26,9 @@ class MockResponse(BaseModel):
 
     model_config = ConfigDict(frozen=True, extra="forbid")
 
-    status_code: int = Field(default=200, description="HTTP status code")
+    status_code: int = Field(
+        default=200, ge=100, le=599, description="HTTP status code"
+    )
     headers: Dict[str, str] = Field(
         default_factory=lambda: {"Content-Type": "application/json"},
         description="HTTP response headers",
@@ -46,18 +48,32 @@ class MockResponse(BaseModel):
         description="Maximum +/- jitter in milliseconds applied around latency_ms",
     )
 
+    @field_validator("headers")
+    @classmethod
+    def _reject_crlf_headers(cls, headers: Dict[str, str]) -> Dict[str, str]:
+        for name, value in headers.items():
+            if not name or any(ch in name for ch in ("\r", "\n", "\x00", ":")):
+                raise ValueError(f"Invalid HTTP header name: {name!r}")
+            if any(ch in value for ch in ("\r", "\n", "\x00")):
+                raise ValueError(f"Invalid HTTP header value for {name!r}")
+        return headers
+
 
 class Action(BaseModel):
     """Proposed state-mutation action originating from the autonomous execution loop."""
 
     model_config = ConfigDict(frozen=True, extra="forbid")
 
-    action_id: str = Field(description="Unique identifier for the action invocation")
+    action_id: str = Field(
+        min_length=1, description="Unique identifier for the action invocation"
+    )
     target_resource: str = Field(
-        description="Designated state target (e.g., field, entity, or path)"
+        min_length=1,
+        description="Designated state target (e.g., field, entity, or path)",
     )
     mutation_type: str = Field(
-        description="Operation classification (e.g., set, append, delete)"
+        min_length=1,
+        description="Operation classification (e.g., set, append, delete)",
     )
     payload: Dict[str, Any] = Field(
         default_factory=dict, description="State-mutation arguments and parameters"
@@ -86,6 +102,7 @@ class Environment(BaseModel):
     )
     memory_limit_bytes: int = Field(
         default=64 * 1024 * 1024,
+        ge=0,
         description="Upper memory allocation boundary in bytes",
     )
     max_mutated_bytes: int = Field(

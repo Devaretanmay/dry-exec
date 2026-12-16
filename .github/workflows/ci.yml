@@ -56,15 +56,30 @@ jobs:
           python -m pytest tests/ -v
 
   container-verification-matrix:
-    name: Containerized Kernel Boundary & Python SDK
+    name: Linux Kernel Boundary & Python SDK
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4.2.2
-      - name: Build Container Verification Harness
-        run: docker build -t dry-exec-test-harness -f docker/Dockerfile.ci .
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+      - name: Rust Cache
+        uses: Swatinem/rust-cache@v2.7.7
+      - name: Setup Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+      - name: Prepare Python Verification Environment
+        run: |
+          python -m venv .venv
+          source .venv/bin/activate
+          python -m pip install --upgrade pip
+          python -m pip install "maturin>=1.5,<2.0" "pytest>=8.0" "pytest-asyncio>=0.23" "pydantic>=2.0"
       - name: Execute Full Ephemeral Verification Suite
-        run: >
-          docker run --rm --privileged
-          --cap-add=SYS_ADMIN
-          --cap-add=SYS_PTRACE
-          dry-exec-test-harness
+        run: |
+          sudo env \
+            "PATH=$PWD/.venv/bin:$PATH" \
+            "VIRTUAL_ENV=$PWD/.venv" \
+            "HOME=$HOME" \
+            "CARGO_HOME=${CARGO_HOME:-$HOME/.cargo}" \
+            "RUSTUP_HOME=${RUSTUP_HOME:-$HOME/.rustup}" \
+            ./tests/container/run_suite_inside_container.sh

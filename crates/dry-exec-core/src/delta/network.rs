@@ -163,12 +163,16 @@ impl TransparentProxy {
         let server_thread = thread::spawn(move || {
             while running_clone.load(Ordering::Relaxed) {
                 match listener.accept() {
-                    Ok((stream, _)) => {
+                    Ok((mut stream, _)) => {
                         let _ = stream.set_nonblocking(false);
                         if active_connections_clone.fetch_add(1, Ordering::AcqRel)
                             >= MAX_CONCURRENT_CONNECTIONS
                         {
                             active_connections_clone.fetch_sub(1, Ordering::AcqRel);
+                            let _ = stream.write_all(
+                                b"HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\n\r\n",
+                            );
+                            let _ = stream.flush();
                             continue;
                         }
                         let schema = schema.clone();
@@ -436,6 +440,12 @@ fn resolve_mock_response(
     }
 }
 
+fn sanitize_header_component(raw: &str) -> String {
+    raw.chars()
+        .filter(|&ch| ch != '\r' && ch != '\n' && ch != '\0')
+        .collect()
+}
+
 fn mock_response_bytes(
     status_code: u16,
     headers: &HashMap<String, String>,
@@ -447,11 +457,17 @@ fn mock_response_bytes(
         400 => "Bad Request",
         403 => "Forbidden",
         404 => "Not Found",
+        503 => "Service Unavailable",
         _ => "Status",
     };
     let mut bytes = format!("HTTP/1.1 {status_code} {reason}\r\n").into_bytes();
     for (key, value) in headers {
-        bytes.extend_from_slice(format!("{key}: {value}\r\n").as_bytes());
+        let clean_key = sanitize_header_component(key);
+        if clean_key.is_empty() || clean_key.contains(':') {
+            continue;
+        }
+        let clean_val = sanitize_header_component(value);
+        bytes.extend_from_slice(format!("{clean_key}: {clean_val}\r\n").as_bytes());
     }
     bytes.extend_from_slice(format!("Content-Length: {}\r\n\r\n", body.len()).as_bytes());
     bytes.extend_from_slice(body);
@@ -730,5 +746,20 @@ mod tests {
             "expected simulated delay >= 40ms, observed {elapsed:?}"
         );
         assert_eq!(proxy.drain_intercepted().len(), 1);
+    }
+
+    #[test]
+    fn mock_response_bytes_strips_crlf_headers() {
+        let mut headers = HashMap::new();
+        headers.insert(
+            "X-Test\r\nInjected".to_string(),
+            "ok\r\nSet-Cookie: evil=1".to_string(),
+        );
+        headers.insert("Bad:Name".to_string(), "value".to_string());
+        let raw = mock_response_bytes(200, &headers, b"hello");
+        let text = String::from_utf8(raw).unwrap();
+        assert!(!text.contains("Bad:Name"));
+        assert!(text.contains("X-TestInjected: okSet-Cookie: evil=1\r\n"));
+        assert!(!text.contains("\r\nSet-Cookie:"));
     }
 }

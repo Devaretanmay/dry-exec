@@ -166,3 +166,32 @@ async def test_macos_proxy_applies_simulated_egress_latency():
     assert len(delta.network_mutations) == 1
     assert delta.network_mutations[0].response_status == 200
     assert delta.network_mutations[0].response_body == b'{"ok":true}'
+
+
+@pytest.mark.asyncio
+async def test_macos_rejects_system_filesystem_root():
+    from dry_exec.exceptions import IsolationSetupError
+
+    action = Action(
+        action_id="macos_reject_etc_007",
+        target_resource="shell_command",
+        mutation_type="execute",
+        payload={"command": ["/bin/sh", "-c", "true"]},
+    )
+    with pytest.raises(IsolationSetupError, match="protected system path"):
+        await DryExecClient().execute_ephemeral_action(
+            Environment(
+                name="macos-reject-system-root",
+                allowed_filesystem_roots=["/etc"],
+            ),
+            action,
+        )
+
+    with pytest.raises(IsolationSetupError, match="allowed_filesystem_roots"):
+        await DryExecClient().execute_ephemeral_action(
+            Environment(
+                name="macos-reject-non-ephemeral-root",
+                allowed_filesystem_roots=["/Users"],
+            ),
+            action,
+        )

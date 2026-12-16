@@ -1,7 +1,7 @@
 """Type-safe models representing deterministic state deltas in Python."""
 
 from enum import Enum
-from typing import Dict, List, Optional
+from typing import Dict, List, Literal, Optional
 from pydantic import BaseModel, ConfigDict, Field
 
 
@@ -66,7 +66,7 @@ class FsMutation(BaseModel):
 
     model_config = ConfigDict(frozen=True)
 
-    mutation_type: str = Field(
+    mutation_type: Literal["created", "modified", "deleted"] = Field(
         description="Classification: created, modified, or deleted"
     )
     path: str = Field(description="Relative path of the target inode")

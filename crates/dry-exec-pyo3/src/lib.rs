@@ -27,6 +27,117 @@ use std::path::PathBuf;
 use std::process::Command;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
+#[cfg(target_os = "macos")]
+fn resolve_macos_path_confidently(raw: &std::path::Path) -> Result<PathBuf, String> {
+    use std::path::Component;
+
+    let abs = if raw.is_absolute() {
+        raw.to_path_buf()
+    } else {
+        std::env::current_dir()
+            .map_err(|e| format!("Unable to resolve relative sandbox path {raw:?}: {e}"))?
+            .join(raw)
+    };
+
+    let mut normalized = PathBuf::new();
+    for comp in abs.components() {
+        match comp {
+            Component::Prefix(p) => normalized.push(p.as_os_str()),
+            Component::RootDir => normalized.push(std::path::MAIN_SEPARATOR_STR),
+            Component::CurDir => {}
+            Component::ParentDir => {
+                normalized.pop();
+            }
+            Component::Normal(seg) => normalized.push(seg),
+        }
+    }
+
+    let mut pending = Vec::new();
+    let mut probe = normalized;
+    while !probe.exists() {
+        let Some(name) = probe.file_name().map(|n| n.to_os_string()) else {
+            return Err(format!(
+                "Sandbox path {raw:?} has no resolvable existing ancestor"
+            ));
+        };
+        pending.push(name);
+        if !probe.pop() {
+            return Err(format!(
+                "Sandbox path {raw:?} has no resolvable existing ancestor"
+            ));
+        }
+    }
+
+    let mut canonical = std::fs::canonicalize(&probe)
+        .map_err(|e| format!("Failed to canonicalize sandbox ancestor {probe:?}: {e}"))?;
+    for seg in pending.into_iter().rev() {
+        canonical.push(seg);
+    }
+    Ok(canonical)
+}
+
+#[cfg(target_os = "macos")]
+fn validate_macos_writable_root(
+    raw: &std::path::Path,
+    require_temp_subtree: bool,
+) -> Result<PathBuf, String> {
+    let resolved = resolve_macos_path_confidently(raw)?;
+
+    for exact in ["/", "/Library", "/var", "/private/var"] {
+        if resolved == std::path::Path::new(exact) {
+            return Err(format!(
+                "Refusing broad macOS writable root {:?}: choose a dedicated workspace or temp subdirectory",
+                resolved
+            ));
+        }
+    }
+
+    if let Some(home) = std::env::var_os("HOME").filter(|v| !v.is_empty()) {
+        let home_canonical = resolve_macos_path_confidently(std::path::Path::new(&home))
+            .unwrap_or_else(|_| PathBuf::from(home));
+        if resolved == home_canonical {
+            return Err(format!(
+                "Refusing HOME directory {:?} as writable Seatbelt root; use a subdirectory or temp root",
+                resolved
+            ));
+        }
+    }
+
+    for tree in ["/System", "/usr", "/bin", "/sbin", "/etc", "/private/etc"] {
+        if resolved.starts_with(tree) {
+            return Err(format!(
+                "Refusing protected system path {:?} as writable Seatbelt root",
+                resolved
+            ));
+        }
+    }
+
+    if require_temp_subtree {
+        let mut temp_bases: Vec<PathBuf> = vec![
+            PathBuf::from("/tmp"),
+            PathBuf::from("/private/tmp"),
+            std::env::temp_dir(),
+        ]
+        .into_iter()
+        .filter_map(|p| std::fs::canonicalize(p).ok())
+        .collect();
+        temp_bases.sort();
+        temp_bases.dedup();
+
+        let in_temp_subtree = temp_bases
+            .iter()
+            .any(|base| resolved.starts_with(base) && resolved != *base);
+        if !in_temp_subtree {
+            return Err(format!(
+                "Refusing non-ephemeral macOS Seatbelt allowed_filesystem_roots path {:?}: must be a subdirectory inside /tmp or system temp dir",
+                resolved
+            ));
+        }
+    }
+
+    Ok(resolved)
+}
+
 /// Schema-driven mock endpoint parsed from 5-tuple or 7-tuple (with latency_ms, jitter_ms).
 struct PyMockEndpoint {
     method: String,
@@ -565,22 +676,21 @@ fn execute_isolated_action(
             execute_macos_command, execute_macos_isolated_process, SeatbeltConfig,
         };
 
-
         let mut coordinator = DeltaCoordinator::new();
-        let requested_scratch_dir = workspace_root
-            .as_ref()
-            .map(std::path::PathBuf::from)
-            .unwrap_or_else(|| {
-                std::path::PathBuf::from(if tmpfs_path.is_empty() {
-                    "/private/tmp/dex_ephemeral"
-                } else {
-                    &tmpfs_path
-                })
-            });
+        let scratch_dir = if let Some(root) = workspace_root.as_ref() {
+            validate_macos_writable_root(std::path::Path::new(root), false)?
+        } else {
+            let raw_tmp = if tmpfs_path.is_empty() {
+                "/private/tmp/dex_ephemeral"
+            } else {
+                &tmpfs_path
+            };
+            validate_macos_writable_root(std::path::Path::new(raw_tmp), true)?
+        };
 
-        let _ = std::fs::create_dir_all(&requested_scratch_dir);
-        let scratch_dir = std::fs::canonicalize(&requested_scratch_dir)
-            .unwrap_or(requested_scratch_dir);
+        std::fs::create_dir_all(&scratch_dir)
+            .map_err(|e| format!("Failed to prepare macOS sandbox root {scratch_dir:?}: {e}"))?;
+        let scratch_dir = std::fs::canonicalize(&scratch_dir).unwrap_or(scratch_dir);
 
         // Snapshot the scratch root before execution so later deltas report modifications and
         // deletions, not just files that happen to remain at the end of the trial.
@@ -601,7 +711,8 @@ fn execute_isolated_action(
 
         let mut allowed_write_paths = vec![scratch_dir.clone()];
         if !tmpfs_path.is_empty() {
-            let ephemeral_root = std::path::PathBuf::from(&tmpfs_path);
+            let ephemeral_root =
+                validate_macos_writable_root(std::path::Path::new(&tmpfs_path), true)?;
             if ephemeral_root != scratch_dir {
                 allowed_write_paths.push(ephemeral_root);
             }

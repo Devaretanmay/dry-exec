@@ -1,13 +1,26 @@
 """Architectural boundary, packaging, and static contract enforcement tests."""
 
 import ast
+import asyncio
 from pathlib import Path
 
 import pytest
 from pydantic import ValidationError
 
 import dry_exec
-from dry_exec import Action, DecisionReceipt, Environment, MockResponse
+from dry_exec import (
+    Action,
+    Choice,
+    DecisionReceipt,
+    Environment,
+    FsMutation,
+    MockResponse,
+    Noul,
+    StateDelta,
+    Trial,
+    _callable_command,
+    sandboxed_mcp_call,
+)
 
 PACKAGE_DIR = Path(dry_exec.__file__).resolve().parent
 
@@ -95,3 +108,108 @@ def test_no_dynamic_getattr_obfuscation_in_client():
     """Control-flow helpers must use direct stdlib calls instead of string-built getattr."""
     source = (PACKAGE_DIR / "client.py").read_text(encoding="utf-8")
     assert '"".join(' not in source
+
+
+def test_schema_and_model_field_bounds_enforced():
+    """Negative limits, invalid statuses, CRLF headers, and unknown mutations fail closed."""
+    with pytest.raises(ValidationError):
+        FsMutation(mutation_type="renamed", path="x.txt")  # type: ignore[arg-type]
+
+    with pytest.raises(ValidationError):
+        Action(action_id="", target_resource="*", mutation_type="execute")
+
+    with pytest.raises(ValidationError):
+        Action(action_id="a1", target_resource="", mutation_type="execute")
+
+    with pytest.raises(ValidationError):
+        Action(action_id="a1", target_resource="*", mutation_type="")
+
+    with pytest.raises(ValidationError):
+        Environment(memory_limit_bytes=-1)
+
+    with pytest.raises(ValidationError):
+        MockResponse(status_code=99)
+
+    with pytest.raises(ValidationError):
+        MockResponse(status_code=600)
+
+    with pytest.raises(ValidationError):
+        MockResponse(headers={"X-Test": "ok\r\nSet-Cookie: evil=1"})
+
+    with pytest.raises(ValidationError):
+        MockResponse(headers={"X-Test\nInjected": "ok"})
+
+
+def test_callable_literal_args_rejected_before_sandbox():
+    """Non-literal custom objects fail fast in Python before temp script creation."""
+
+    class CustomObj:
+        def __repr__(self) -> str:
+            return "(__import__('os').system('id'))"
+
+    def sample(value):
+        return value
+
+    with pytest.raises(TypeError, match="literal-serializable"):
+        _callable_command(sample, (CustomObj(),), {})
+
+
+@pytest.mark.asyncio
+async def test_mcp_call_rejects_non_literal_args_without_fallback():
+    """MCP runner propagates literal validation TypeError rather than falling back."""
+
+    class NonLiteral:
+        pass
+
+    def sample_tool(item):
+        return item
+
+    with pytest.raises(TypeError, match="literal-serializable"):
+        await sandboxed_mcp_call(sample_tool, NonLiteral())
+
+
+@pytest.mark.asyncio
+async def test_trial_lifecycle_state_transitions_and_concurrent_commit(tmp_path):
+    """Trial enforces valid state transitions and single-shot concurrent commit."""
+    scratch = tmp_path / "scratch"
+    workspace = tmp_path / "workspace"
+    scratch.mkdir()
+    workspace.mkdir()
+    (scratch / "result.txt").write_text("committed", encoding="utf-8")
+
+    delta = StateDelta(
+        fs_mutations=[FsMutation(mutation_type="created", path="result.txt")],
+        total_bytes_mutated=9,
+        duration_nanos=100,
+        decision=DecisionReceipt(
+            choice=Choice.ALLOWED,
+            risk_score=0.0,
+            noul_trigger=Noul.AUTO_COMMIT,
+            reason="safe",
+        ),
+    )
+    trial = Trial(
+        delta=delta,
+        environment=Environment(),
+        action=Action(action_id="t1", target_resource="*", mutation_type="write"),
+        scratch_dir=str(scratch),
+        workspace_dir=str(workspace),
+    )
+
+    await asyncio.gather(trial.commit(), trial.commit())
+    assert trial.is_committed is True
+    assert trial.is_rolled_back is False
+    assert (workspace / "result.txt").read_text(encoding="utf-8") == "committed"
+
+    await trial.rollback()
+    assert trial.is_committed is True
+
+    rolled = Trial(
+        delta=delta,
+        environment=Environment(),
+        action=Action(action_id="t2", target_resource="*", mutation_type="write"),
+    )
+    await asyncio.gather(rolled.rollback(), rolled.rollback())
+    assert rolled.is_rolled_back is True
+    with pytest.raises(RuntimeError, match="already been rolled back"):
+        await rolled.commit()

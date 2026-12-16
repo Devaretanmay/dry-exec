@@ -4,7 +4,36 @@ import ast
 import inspect
 import tempfile
 import textwrap
-from typing import Any, Callable, Optional
+from typing import Any, Callable, Mapping, Optional, Tuple
+
+
+class NonLiteralArgumentError(TypeError):
+    """Raised when sandboxed callable arguments cannot safely round-trip via ast.literal_eval."""
+
+
+def validate_literal_args(
+    args: Tuple[Any, ...], kwargs: Mapping[str, Any]
+) -> Tuple[str, str]:
+    """Verify args and kwargs serialize strictly as Python literal ASTs."""
+    args_tuple = tuple(args)
+    kwargs_dict = dict(kwargs)
+    args_repr = repr(args_tuple)
+    kwargs_repr = repr(kwargs_dict)
+    try:
+        parsed_args = ast.literal_eval(args_repr)
+        parsed_kwargs = ast.literal_eval(kwargs_repr)
+    except (ValueError, SyntaxError, TypeError, MemoryError, RecursionError) as exc:
+        raise NonLiteralArgumentError(
+            "Sandboxed callables accept only literal-serializable arguments "
+            "(str, bytes, int, float, bool, None, tuple, list, dict, set); "
+            "pass custom objects as serialized primitives instead."
+        ) from exc
+
+    if not isinstance(parsed_args, tuple) or not isinstance(parsed_kwargs, dict):
+        raise NonLiteralArgumentError(
+            "Sandboxed callable arguments must deserialize to (tuple, dict)."
+        )
+    return args_repr, kwargs_repr
 
 
 def extract_callable_source(fn: Callable[..., Any]) -> str:

@@ -9,7 +9,11 @@ import sys
 import uuid
 from typing import Any, Callable, Coroutine, Optional, Set, Tuple, TypeVar, Union
 
-from dry_exec._callable import extract_callable_source, write_temp_script
+from dry_exec._callable import (
+    extract_callable_source,
+    validate_literal_args,
+    write_temp_script,
+)
 
 from dry_exec.agent import Agent, AgentExecutionResult, DryExecAgent
 from dry_exec.client import DryExecClient, Trial
@@ -64,8 +68,9 @@ def _callable_command(
     fn: Callable[..., Any], args: Tuple[Any, ...], kwargs: dict[str, Any]
 ) -> Tuple[list[str], str]:
     """Create a short-lived Python worker script for isolated execution."""
+    args_repr, kwargs_repr = validate_literal_args(args, kwargs)
     source = extract_callable_source(fn)
-    invocation = f"{fn.__name__}(*{args!r}, **{kwargs!r})"
+    invocation = f"{fn.__name__}(*{args_repr}, **{kwargs_repr})"
     if inspect.iscoroutinefunction(fn):
         invocation = f"asyncio.run({invocation})"
     script = f"import asyncio\n{source}\n\n{invocation}\n"
