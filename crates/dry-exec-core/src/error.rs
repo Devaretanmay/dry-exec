@@ -69,4 +69,7 @@ pub enum BoundaryExitStatus {
         syscall_nr: u32,
         instruction_pointer: u64,
     },
+
+    /// Isolated execution exceeded the configured wall-clock timeout and its tree was terminated.
+    TimedOut { timeout_ms: u64 },
 }

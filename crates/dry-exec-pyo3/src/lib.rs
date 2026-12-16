@@ -643,6 +643,9 @@ fn execute_isolated_action(
             BoundaryExitStatus::Signaled(sig) => {
                 Err(format!("Process terminated by signal: {sig}"))
             }
+            BoundaryExitStatus::TimedOut { timeout_ms } => Err(format!(
+                "Execution timed out after {timeout_ms}ms and process tree was terminated"
+            )),
             BoundaryExitStatus::Exited(code) => {
                 if code != 0 {
                     return Err(format!("Process exited with status code {code}"));
@@ -875,7 +878,11 @@ fn delta_to_pydict(
                 fs_dict.set_item("mode", mode)?;
                 fs_dict.set_item("size", size)?;
             }
-            dry_exec_core::delta::FsMutation::Modified { path, deltas } => {
+            dry_exec_core::delta::FsMutation::Modified {
+                path,
+                deltas,
+                capture: _,
+            } => {
                 fs_dict.set_item("mutation_type", "modified")?;
                 fs_dict.set_item("path", path.to_string_lossy())?;
                 fs_dict.set_item("deltas", byte_deltas_to_pylist(py, deltas)?)?;

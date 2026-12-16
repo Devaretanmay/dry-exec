@@ -134,6 +134,13 @@ pub struct ProcessBoundaryConfig {
     /// Requires a delegated cgroup v2 hierarchy with the memory controller enabled.
     pub cgroup_memory_limit: Option<u64>,
 
+    /// Optional cgroup v2 process-count ceiling (`pids.max`) applied to the isolated subtree.
+    pub cgroup_pids_limit: Option<u64>,
+
+    /// Optional wall-clock execution timeout in milliseconds. On expiration the entire child
+    /// PID namespace is terminated with SIGKILL.
+    pub timeout_ms: Option<u64>,
+
     /// Optional deterministic network boundary. When configured, the isolated execution layer
     /// binds the mock listener inside its own network namespace and forwards the descriptor to
     /// the control plane, which serves it: outbound requests from within the boundary reach the
@@ -149,6 +156,8 @@ impl Default for ProcessBoundaryConfig {
             seccomp_filter: SeccompFilter::default().with_baseline_whitelist(),
             landlock: false,
             cgroup_memory_limit: None,
+            cgroup_pids_limit: None,
+            timeout_ms: None,
             network_boundary: None,
         }
     }
@@ -348,7 +357,11 @@ struct CgroupGuard {
 impl CgroupGuard {
     const ROOT: &'static str = "/sys/fs/cgroup";
 
-    fn create(limit_bytes: u64, child_pid: i32) -> Result<Self, IsolationError> {
+    fn create(
+        limit_bytes: Option<u64>,
+        pids_limit: Option<u64>,
+        child_pid: i32,
+    ) -> Result<Self, IsolationError> {
         let root = std::path::Path::new(Self::ROOT);
         if !root.join("cgroup.controllers").exists() {
             return Err(IsolationError::ProcessFailure(
@@ -369,20 +382,28 @@ impl CgroupGuard {
         })?;
 
         let guard = Self { path };
-        std::fs::write(guard.path.join("memory.max"), limit_bytes.to_string()).map_err(
-            |error| {
+        if let Some(bytes) = limit_bytes {
+            std::fs::write(guard.path.join("memory.max"), bytes.to_string()).map_err(|error| {
                 IsolationError::ProcessFailure(format!(
-                    "Failed to set cgroup memory.max to {limit_bytes}: {error}"
+                    "Failed to set cgroup memory.max to {bytes}: {error}"
                 ))
-            },
-        )?;
+            })?;
 
-        let swap_max = guard.path.join("memory.swap.max");
-        if swap_max.exists() {
-            std::fs::write(&swap_max, "0").map_err(|error| {
+            let swap_max = guard.path.join("memory.swap.max");
+            if swap_max.exists() {
+                std::fs::write(&swap_max, "0").map_err(|error| {
+                    IsolationError::ProcessFailure(format!(
+                        "Failed to disable cgroup swap for {}: {error}",
+                        guard.path.display()
+                    ))
+                })?;
+            }
+        }
+
+        if let Some(pids) = pids_limit {
+            std::fs::write(guard.path.join("pids.max"), pids.to_string()).map_err(|error| {
                 IsolationError::ProcessFailure(format!(
-                    "Failed to disable cgroup swap for {}: {error}",
-                    guard.path.display()
+                    "Failed to set cgroup pids.max to {pids}: {error}"
                 ))
             })?;
         }
@@ -702,10 +723,14 @@ where
         (None, None) => None,
     };
 
-    // Apply the cgroup memory ceiling while the child is parked before baseline reset.
-    let _cgroup_guard = match config.cgroup_memory_limit {
-        Some(limit) => {
-            let guard = match CgroupGuard::create(limit, child_pid) {
+    // Apply the cgroup memory and/or pids ceilings while the child is parked before baseline reset.
+    let _cgroup_guard =
+        if config.cgroup_memory_limit.is_some() || config.cgroup_pids_limit.is_some() {
+            let guard = match CgroupGuard::create(
+                config.cgroup_memory_limit,
+                config.cgroup_pids_limit,
+                child_pid,
+            ) {
                 Ok(guard) => guard,
                 Err(error) => {
                     terminate_child(pid);
@@ -717,9 +742,9 @@ where
                 return Err(error);
             }
             Some(guard)
-        }
-        None => None,
-    };
+        } else {
+            None
+        };
 
     // Reset kernel page-table tracking for child: write "4\n" to /proc/[pid]/clear_refs
     let clear_refs_path = format!("/proc/{}/clear_refs", child_pid);
@@ -739,6 +764,37 @@ where
 
     // Send ACK byte to release child into action execution
     send_control_byte(parent_sock.as_raw_fd(), 1);
+
+    if let Some(limit_ms) = config.timeout_ms.filter(|&ms| ms > 0) {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_millis(limit_ms);
+        loop {
+            let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+            if remaining.is_zero() {
+                terminate_child(pid);
+                return Ok((
+                    BoundaryExitStatus::TimedOut {
+                        timeout_ms: limit_ms,
+                    },
+                    None,
+                ));
+            }
+            let wait_ms = remaining.as_millis().min(250) as libc::c_int;
+            let mut pfd = libc::pollfd {
+                fd: parent_sock.as_raw_fd(),
+                events: libc::POLLIN | libc::POLLHUP,
+                revents: 0,
+            };
+            let poll_res = unsafe { libc::poll(&mut pfd, 1, wait_ms.max(1)) };
+            if poll_res > 0 {
+                break;
+            }
+            if poll_res < 0
+                && std::io::Error::last_os_error().kind() != std::io::ErrorKind::Interrupted
+            {
+                break;
+            }
+        }
+    }
 
     // Await the completion frame: a boundary breach record or a clean-completion marker
     let mut tag = [0u8; 1];

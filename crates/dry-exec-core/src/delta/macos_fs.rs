@@ -89,6 +89,16 @@ pub fn compute_macos_fs_delta(
     crate::delta::fs::FsSnapshot::capture(baseline)?.compute_delta_at(ephemeral)
 }
 
+/// Computes the filesystem state delta with an explicit per-file capture cap (`max_capture_bytes`).
+pub fn compute_macos_fs_delta_with_limit(
+    baseline: &Path,
+    ephemeral: &Path,
+    max_capture_bytes: u64,
+) -> Result<Vec<FsMutation>, DeltaError> {
+    crate::delta::fs::FsSnapshot::capture(baseline)?
+        .compute_delta_at_with_limit(ephemeral, max_capture_bytes)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

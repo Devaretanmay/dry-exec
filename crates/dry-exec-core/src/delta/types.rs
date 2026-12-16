@@ -24,6 +24,27 @@ pub struct PageMutation {
     pub deltas: Vec<ByteDelta>,
 }
 
+/// Capture completeness and integrity metadata for a modified filesystem entry.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct FsCaptureInfo {
+    /// Full pre-execution baseline size in bytes (or target length for symlinks).
+    pub original_size: u64,
+    /// Full post-execution mutated size in bytes.
+    pub mutated_size: u64,
+    /// Prefix bytes captured for the baseline version.
+    pub captured_original_bytes: usize,
+    /// Prefix bytes captured for the mutated version.
+    pub captured_mutated_bytes: usize,
+    /// Whether either baseline or mutated byte capture was capped by `max_capture_bytes`.
+    pub truncated: bool,
+    /// True only when both baseline and mutated payloads were captured completely without truncation.
+    pub capture_complete: bool,
+    /// Full-file SHA-256 digest of the baseline regular file when available.
+    pub original_sha256: Option<[u8; 32]>,
+    /// Full-file SHA-256 digest of the mutated regular file when available.
+    pub mutated_sha256: Option<[u8; 32]>,
+}
+
 /// Ephemeral filesystem state mutation within the isolated tmpfs mount.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum FsMutation {
@@ -33,6 +54,7 @@ pub enum FsMutation {
     Modified {
         path: PathBuf,
         deltas: Vec<ByteDelta>,
+        capture: FsCaptureInfo,
     },
     /// Inode removed during execution layer lifecycle.
     Deleted { path: PathBuf },
@@ -45,6 +67,14 @@ impl FsMutation {
             Self::Created { path, .. } => path.as_path(),
             Self::Modified { path, .. } => path.as_path(),
             Self::Deleted { path } => path.as_path(),
+        }
+    }
+
+    /// Capture completeness metadata when this mutation is a modification.
+    pub fn capture_info(&self) -> Option<&FsCaptureInfo> {
+        match self {
+            Self::Modified { capture, .. } => Some(capture),
+            _ => None,
         }
     }
 
@@ -112,10 +142,14 @@ pub struct StateDelta {
     pub total_bytes_mutated: usize,
     /// State delta computation duration in nanoseconds.
     pub duration_nanos: u64,
-    /// Captured stdout emitted by the isolated action.
+    /// Captured stdout emitted by the isolated action (bounded by resource limits).
     pub stdout: Vec<u8>,
-    /// Captured stderr emitted by the isolated action.
+    /// Captured stderr emitted by the isolated action (bounded by resource limits).
     pub stderr: Vec<u8>,
+    /// Whether stdout exceeded the configured byte capture limit.
+    pub stdout_truncated: bool,
+    /// Whether stderr exceeded the configured byte capture limit.
+    pub stderr_truncated: bool,
     /// Exit status returned by the isolated action.
     pub exit_code: i32,
 }
@@ -142,6 +176,7 @@ mod tests {
         let bashrc_mutation = FsMutation::Modified {
             path: PathBuf::from("/home/user/.bashrc"),
             deltas: vec![],
+            capture: FsCaptureInfo::default(),
         };
         assert!(bashrc_mutation.is_deferred_execution_hazard());
 
@@ -155,6 +190,7 @@ mod tests {
         let activate_mutation = FsMutation::Modified {
             path: PathBuf::from(".venv/bin/activate"),
             deltas: vec![],
+            capture: FsCaptureInfo::default(),
         };
         assert!(activate_mutation.is_deferred_execution_hazard());
 

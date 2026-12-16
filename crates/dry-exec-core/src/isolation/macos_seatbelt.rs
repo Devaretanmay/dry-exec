@@ -2,7 +2,7 @@
 
 use crate::error::IsolationError;
 use std::ffi::{CStr, CString};
-use std::path::PathBuf;
+use std::path::{Component, Path, PathBuf};
 
 extern "C" {
     fn sandbox_init(
@@ -187,6 +187,124 @@ pub fn apply_seatbelt_profile(profile: &str) -> Result<(), IsolationError> {
     }
 
     Ok(())
+}
+
+fn resolve_macos_path_confidently(raw: &Path) -> Result<PathBuf, IsolationError> {
+    let abs = if raw.is_absolute() {
+        raw.to_path_buf()
+    } else {
+        std::env::current_dir()
+            .map_err(|e| {
+                IsolationError::SeatbeltFailure(format!(
+                    "Unable to resolve relative sandbox path {raw:?}: {e}"
+                ))
+            })?
+            .join(raw)
+    };
+
+    let mut normalized = PathBuf::new();
+    for comp in abs.components() {
+        match comp {
+            Component::Prefix(p) => normalized.push(p.as_os_str()),
+            Component::RootDir => normalized.push(std::path::MAIN_SEPARATOR_STR),
+            Component::CurDir => {}
+            Component::ParentDir => {
+                normalized.pop();
+            }
+            Component::Normal(seg) => normalized.push(seg),
+        }
+    }
+
+    let mut pending = Vec::new();
+    let mut probe = normalized;
+    while !probe.exists() {
+        let Some(name) = probe.file_name().map(|n| n.to_os_string()) else {
+            return Err(IsolationError::SeatbeltFailure(format!(
+                "Sandbox path {raw:?} has no resolvable existing ancestor"
+            )));
+        };
+        pending.push(name);
+        if !probe.pop() {
+            return Err(IsolationError::SeatbeltFailure(format!(
+                "Sandbox path {raw:?} has no resolvable existing ancestor"
+            )));
+        }
+    }
+
+    let mut canonical = std::fs::canonicalize(&probe).map_err(|e| {
+        IsolationError::SeatbeltFailure(format!(
+            "Failed to canonicalize sandbox ancestor {probe:?}: {e}"
+        ))
+    })?;
+    for seg in pending.into_iter().rev() {
+        canonical.push(seg);
+    }
+    Ok(canonical)
+}
+
+/// Validates and canonicalizes a macOS Seatbelt writable root prior to directory creation.
+///
+/// Rejects system trees (`/`, `/System`, `/usr`, `/bin`, `/sbin`, `/etc`, `/private/etc`,
+/// `/Library`, `/var`, `/private/var`), `$HOME`, and non-temp paths when `require_temp_subtree` is true.
+pub fn validate_macos_writable_root(
+    raw: &Path,
+    require_temp_subtree: bool,
+) -> Result<PathBuf, IsolationError> {
+    let resolved = resolve_macos_path_confidently(raw)?;
+
+    for exact in ["/", "/Library", "/var", "/private/var"] {
+        if resolved == Path::new(exact) {
+            return Err(IsolationError::SeatbeltFailure(format!(
+                "Refusing broad macOS writable root {:?}: choose a dedicated workspace or temp subdirectory",
+                resolved
+            )));
+        }
+    }
+
+    if let Some(home) = std::env::var_os("HOME").filter(|v| !v.is_empty()) {
+        let home_canonical = resolve_macos_path_confidently(Path::new(&home))
+            .unwrap_or_else(|_| PathBuf::from(home));
+        if resolved == home_canonical {
+            return Err(IsolationError::SeatbeltFailure(format!(
+                "Refusing HOME directory {:?} as writable Seatbelt root; use a subdirectory or temp root",
+                resolved
+            )));
+        }
+    }
+
+    for tree in ["/System", "/usr", "/bin", "/sbin", "/etc", "/private/etc"] {
+        if resolved.starts_with(tree) {
+            return Err(IsolationError::SeatbeltFailure(format!(
+                "Refusing protected system path {:?} as writable Seatbelt root",
+                resolved
+            )));
+        }
+    }
+
+    if require_temp_subtree {
+        let mut temp_bases: Vec<PathBuf> = vec![
+            PathBuf::from("/tmp"),
+            PathBuf::from("/private/tmp"),
+            std::env::temp_dir(),
+        ]
+        .into_iter()
+        .filter_map(|p| std::fs::canonicalize(p).ok())
+        .collect();
+        temp_bases.sort();
+        temp_bases.dedup();
+
+        let in_temp_subtree = temp_bases
+            .iter()
+            .any(|base| resolved.starts_with(base) && resolved != *base);
+        if !in_temp_subtree {
+            return Err(IsolationError::SeatbeltFailure(format!(
+                "Refusing non-ephemeral macOS Seatbelt allowed_filesystem_roots path {:?}: must be a subdirectory inside /tmp or system temp dir",
+                resolved
+            )));
+        }
+    }
+
+    Ok(resolved)
 }
 
 #[cfg(test)]

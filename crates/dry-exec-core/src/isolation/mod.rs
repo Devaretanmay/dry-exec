@@ -34,6 +34,11 @@ pub mod macos_process;
 pub mod macos_seatbelt;
 
 #[cfg(target_os = "macos")]
-pub use macos_process::{execute_macos_command, execute_macos_isolated_process};
+pub use macos_process::{
+    execute_macos_command, execute_macos_command_with_limits, execute_macos_isolated_process,
+    MacosCommandLimits, MacosCommandOutcome,
+};
 #[cfg(target_os = "macos")]
-pub use macos_seatbelt::{apply_seatbelt_profile, generate_seatbelt_profile, SeatbeltConfig};
+pub use macos_seatbelt::{
+    apply_seatbelt_profile, generate_seatbelt_profile, validate_macos_writable_root, SeatbeltConfig,
+};

@@ -11,16 +11,22 @@ pub mod decision;
 pub mod delta;
 pub mod error;
 pub mod isolation;
+pub mod trial;
 
 pub use decision::{
     evaluate, evaluate_with_neural, Choice, DecisionReceipt, DeltaSummary, Environment, Noul, Score,
 };
 pub use delta::{
-    clone_directory, AnonymousMemoryRegion, ByteDelta, DeltaCoordinator, FsMutation,
+    clone_directory, AnonymousMemoryRegion, ByteDelta, DeltaCoordinator, FsCaptureInfo, FsMutation,
     InterceptedRequest, MockResponse, NetworkBoundary, NetworkMockSchema, PageMutation, StateDelta,
-    TransparentProxy,
+    TransparentProxy, MAX_DIFF_CAPTURE_BYTES,
 };
 pub use error::{BoundaryExitStatus, DeltaError, IsolationError};
+pub use trial::{
+    probe_capabilities, recover_workspace_journals, run_workspace_trial, CommitAuthorization,
+    HostCapabilities, ResourceLimits, SecurityLevel, TrialConfig, TrialError, TrialHandle,
+    TrialState,
+};
 
 #[cfg(target_os = "linux")]
 pub use isolation::{

@@ -1,6 +1,7 @@
 //! Deterministic state delta engine module.
 
 pub mod clone;
+pub mod digest;
 pub mod fs;
 pub mod memory;
 pub mod network;
@@ -13,7 +14,7 @@ pub mod pagemap;
 pub mod macos_fs;
 
 pub use clone::clone_directory;
-pub use fs::{FsSnapshot, InodeRecord};
+pub use fs::{FsSnapshot, InodeRecord, MAX_DIFF_CAPTURE_BYTES};
 #[cfg(target_os = "linux")]
 pub use memory::{clear_soft_dirty_bits, read_process_memory};
 pub use memory::{AnonymousMemoryRegion, PAGE_SIZE};
@@ -22,10 +23,14 @@ pub use network::{
 };
 #[cfg(target_os = "linux")]
 pub use pagemap::scan_dirty_pages;
-pub use types::{ByteDelta, FsMutation, InterceptedRequest, PageMutation, StateDelta};
+pub use types::{
+    ByteDelta, FsCaptureInfo, FsMutation, InterceptedRequest, PageMutation, StateDelta,
+};
 
 #[cfg(target_os = "macos")]
-pub use macos_fs::{apfs_clone_directory, compute_macos_fs_delta};
+pub use macos_fs::{
+    apfs_clone_directory, compute_macos_fs_delta, compute_macos_fs_delta_with_limit,
+};
 
 use crate::error::DeltaError;
 use std::path::Path;
@@ -106,6 +111,22 @@ impl DeltaCoordinator {
         memory_region: Option<(&AnonymousMemoryRegion, usize)>,
         current_fs_root: Option<&Path>,
     ) -> Result<StateDelta, DeltaError> {
+        self.compute_full_delta_with_limit(
+            child_pid,
+            memory_region,
+            current_fs_root,
+            MAX_DIFF_CAPTURE_BYTES,
+        )
+    }
+
+    /// Compute full state delta with an explicit per-file capture cap (`max_capture_bytes`).
+    pub fn compute_full_delta_with_limit(
+        &self,
+        child_pid: i32,
+        memory_region: Option<(&AnonymousMemoryRegion, usize)>,
+        current_fs_root: Option<&Path>,
+        max_capture_bytes: u64,
+    ) -> Result<StateDelta, DeltaError> {
         let start = Instant::now();
 
         // 1. Compute memory mutations (Linux: soft-dirty pagemap; macOS: empty graceful degradation)
@@ -126,16 +147,16 @@ impl DeltaCoordinator {
         // 2. Compute filesystem mutations via snapshot comparison
         let fs_mutations = if let Some(ref snapshot) = self.fs_snapshot {
             if let Some(root) = current_fs_root {
-                snapshot.compute_delta_at(root)?
+                snapshot.compute_delta_at_with_limit(root, max_capture_bytes)?
             } else {
                 let child_root = Path::new("/proc")
                     .join(child_pid.to_string())
                     .join("root")
                     .join(snapshot.root.strip_prefix("/").unwrap_or(&snapshot.root));
                 if child_root.exists() {
-                    snapshot.compute_delta_at(&child_root)?
+                    snapshot.compute_delta_at_with_limit(&child_root, max_capture_bytes)?
                 } else {
-                    snapshot.compute_delta()?
+                    snapshot.compute_delta_at_with_limit(&snapshot.root, max_capture_bytes)?
                 }
             }
         } else {
@@ -152,11 +173,22 @@ impl DeltaCoordinator {
         baseline_root: Option<&Path>,
         ephemeral_root: Option<&Path>,
     ) -> Result<StateDelta, DeltaError> {
+        self.compute_macos_delta_with_limit(baseline_root, ephemeral_root, MAX_DIFF_CAPTURE_BYTES)
+    }
+
+    /// Compute state delta on macOS with explicit per-file capture cap (`max_capture_bytes`).
+    #[cfg(target_os = "macos")]
+    pub fn compute_macos_delta_with_limit(
+        &self,
+        baseline_root: Option<&Path>,
+        ephemeral_root: Option<&Path>,
+        max_capture_bytes: u64,
+    ) -> Result<StateDelta, DeltaError> {
         let start = Instant::now();
         let fs_mutations = if let (Some(base), Some(ephem)) = (baseline_root, ephemeral_root) {
-            compute_macos_fs_delta(base, ephem)?
+            compute_macos_fs_delta_with_limit(base, ephem, max_capture_bytes)?
         } else if let Some(ref snapshot) = self.fs_snapshot {
-            snapshot.compute_delta()?
+            snapshot.compute_delta_at_with_limit(&snapshot.root, max_capture_bytes)?
         } else {
             Vec::new()
         };
@@ -191,9 +223,15 @@ impl DeltaCoordinator {
         for fs_mut in &fs_mutations {
             match fs_mut {
                 FsMutation::Created { size, .. } => total_bytes += *size as usize,
-                FsMutation::Modified { deltas, .. } => {
-                    for d in deltas {
-                        total_bytes += d.mutated.len();
+                FsMutation::Modified {
+                    deltas, capture, ..
+                } => {
+                    if capture.mutated_size > 0 {
+                        total_bytes += usize::try_from(capture.mutated_size).unwrap_or(usize::MAX);
+                    } else {
+                        for d in deltas {
+                            total_bytes += d.mutated.len();
+                        }
                     }
                 }
                 FsMutation::Deleted { .. } => {}
@@ -212,6 +250,8 @@ impl DeltaCoordinator {
             duration_nanos: start.elapsed().as_nanos() as u64,
             stdout: Vec::new(),
             stderr: Vec::new(),
+            stdout_truncated: false,
+            stderr_truncated: false,
             exit_code: 0,
         }
     }
