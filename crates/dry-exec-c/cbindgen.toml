@@ -1,0 +1,31 @@
+language = "C"
+cpp_compat = true
+include_guard = "DRYEXEC_H"
+autogen_warning = "/* Generated automatically by cbindgen from crates/dry-exec-c. Do not edit manually. */"
+style = "both"
+documentation = true
+documentation_style = "c"
+line_length = 100
+sys_includes = ["stddef.h"]
+
+[enum]
+prefix_with_name = true
+rename_variants = "ScreamingSnakeCase"
+
+[export]
+include = [
+    "DRYEXEC_ABI_VERSION",
+    "DRYEXEC_EXPERIMENTAL_ABI",
+    "DryexecStatus",
+    "DryexecSecurityLevel",
+    "DryexecTrialState",
+    "DryexecCommitAuthorization",
+    "DryexecFsMutationKind",
+    "DryexecChoice",
+    "DryexecNoul",
+    "DryexecCapabilities",
+    "DryexecMockEndpoint",
+    "DryexecTrialOptions",
+    "DryexecTrial",
+    "DryexecError",
+]

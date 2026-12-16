@@ -1,0 +1,23 @@
+[package]
+name = "dry-exec-c"
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.85"
+license = "MIT"
+repository = "https://github.com/Devaretanmay/dry-exec"
+authors = ["dry-exec systems engineering"]
+description = "Embeddable C99 library (libdryexec) exposing isolated workspace trials from dry-exec-core"
+
+[lib]
+name = "dryexec"
+crate-type = ["cdylib", "staticlib", "rlib"]
+
+[dependencies]
+dry-exec-core = { path = "../dry-exec-core" }
+libc = "0.2"
+
+[dev-dependencies]
+tempfile = "3.10"
+
+[lints]
+workspace = true
