@@ -323,7 +323,8 @@ static void test_abi_compat_recovery_and_repeat_loop(void) {
     /* 3. Journal recovery on simulated interrupted commit */
     char ws[256];
     make_tmpdir(ws, "recov");
-    char p_target[512], j_dir[512], j_manifest[512], j_bak[512];
+    char p_target[512], j_dir[512];
+    char j_manifest[1024], j_bak[1024];
     snprintf(p_target, sizeof(p_target), "%s/data.txt", ws);
     snprintf(j_dir, sizeof(j_dir), "%s/.dex_journal_crash", ws);
     snprintf(j_manifest, sizeof(j_manifest), "%s/journal.manifest", j_dir);
