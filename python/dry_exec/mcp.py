@@ -62,7 +62,7 @@ async def _dex_entry():
         res = {fn.__name__}(*{args!r}, **{kwargs!r})
     try:
         data = json.dumps(res)
-    except Exception:
+    except (TypeError, ValueError):
         data = json.dumps(str(res))
     with open({result_file_name!r}, "w") as f:
         f.write(data)

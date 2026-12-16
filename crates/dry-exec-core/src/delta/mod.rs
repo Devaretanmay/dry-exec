@@ -142,21 +142,46 @@ impl DeltaCoordinator {
             Vec::new()
         };
 
-        // 3. Collect intercepted outbound network requests
+        Ok(self.finalize_delta(memory_mutations, fs_mutations, start))
+    }
+
+    /// Compute state delta on macOS using APFS snapshot diffing and network proxy captures.
+    #[cfg(target_os = "macos")]
+    pub fn compute_macos_delta(
+        &self,
+        baseline_root: Option<&Path>,
+        ephemeral_root: Option<&Path>,
+    ) -> Result<StateDelta, DeltaError> {
+        let start = Instant::now();
+        let fs_mutations = if let (Some(base), Some(ephem)) = (baseline_root, ephemeral_root) {
+            compute_macos_fs_delta(base, ephem)?
+        } else if let Some(ref snapshot) = self.fs_snapshot {
+            snapshot.compute_delta()?
+        } else {
+            Vec::new()
+        };
+
+        Ok(self.finalize_delta(Vec::new(), fs_mutations, start))
+    }
+
+    fn finalize_delta(
+        &self,
+        memory_mutations: Vec<PageMutation>,
+        fs_mutations: Vec<FsMutation>,
+        start: Instant,
+    ) -> StateDelta {
         let network_mutations = if let Some(ref proxy) = self.network_proxy {
             proxy.drain_intercepted()
         } else {
             Vec::new()
         };
 
-        // 3b. Collect the refused-route scalar, which drives categorical decision routing
         let schema_breaches = self
             .network_proxy
             .as_ref()
             .map(|proxy| proxy.schema_breaches())
             .unwrap_or(0);
 
-        // 4. Aggregate total bytes mutated
         let mut total_bytes = 0;
         for page in &memory_mutations {
             for delta in &page.deltas {
@@ -178,77 +203,16 @@ impl DeltaCoordinator {
             total_bytes += net_mut.request_body.len();
         }
 
-        let duration_nanos = start.elapsed().as_nanos() as u64;
-
-        Ok(StateDelta {
+        StateDelta {
             memory_mutations,
             fs_mutations,
             network_mutations,
             schema_breaches,
             total_bytes_mutated: total_bytes,
-            duration_nanos,
+            duration_nanos: start.elapsed().as_nanos() as u64,
             stdout: Vec::new(),
             stderr: Vec::new(),
             exit_code: 0,
-        })
-    }
-
-    /// Compute state delta on macOS using APFS snapshot diffing and network proxy captures.
-    #[cfg(target_os = "macos")]
-    pub fn compute_macos_delta(
-        &self,
-        baseline_root: Option<&Path>,
-        ephemeral_root: Option<&Path>,
-    ) -> Result<StateDelta, DeltaError> {
-        let start = Instant::now();
-        let fs_mutations = if let (Some(base), Some(ephem)) = (baseline_root, ephemeral_root) {
-            compute_macos_fs_delta(base, ephem)?
-        } else if let Some(ref snapshot) = self.fs_snapshot {
-            snapshot.compute_delta()?
-        } else {
-            Vec::new()
-        };
-
-        let network_mutations = if let Some(ref proxy) = self.network_proxy {
-            proxy.drain_intercepted()
-        } else {
-            Vec::new()
-        };
-
-        let schema_breaches = self
-            .network_proxy
-            .as_ref()
-            .map(|proxy| proxy.schema_breaches())
-            .unwrap_or(0);
-
-        let mut total_bytes = 0;
-        for fs_mut in &fs_mutations {
-            match fs_mut {
-                FsMutation::Created { size, .. } => total_bytes += *size as usize,
-                FsMutation::Modified { deltas, .. } => {
-                    for d in deltas {
-                        total_bytes += d.mutated.len();
-                    }
-                }
-                FsMutation::Deleted { .. } => {}
-            }
         }
-        for net_mut in &network_mutations {
-            total_bytes += net_mut.request_body.len();
-        }
-
-        let duration_nanos = start.elapsed().as_nanos() as u64;
-
-        Ok(StateDelta {
-            memory_mutations: Vec::new(),
-            fs_mutations,
-            network_mutations,
-            schema_breaches,
-            total_bytes_mutated: total_bytes,
-            duration_nanos,
-            stdout: Vec::new(),
-            stderr: Vec::new(),
-            exit_code: 0,
-        })
     }
 }
