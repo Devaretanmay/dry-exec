@@ -500,6 +500,8 @@ class DryExecClient:
                         mock_resp.status_code,
                         mock_resp.headers,
                         mock_resp.body.encode("utf-8"),
+                        mock_resp.latency_ms,
+                        mock_resp.jitter_ms,
                     )
                 )
 

@@ -364,6 +364,7 @@ fn test_assertion_e_network_boundary_interception() {
                 "application/json".to_string(),
             )]),
             body: b"{\"id\":\"ch_mock_9988\"}".to_vec(),
+            ..MockResponse::default()
         },
     );
 

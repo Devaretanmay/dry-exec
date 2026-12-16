@@ -25,8 +25,73 @@ use std::path::PathBuf;
 use std::process::Command;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
-/// Schema-driven mock endpoint: (method, path, status_code, headers, body).
-type MockEndpoint = (String, String, u16, HashMap<String, String>, Vec<u8>);
+/// Schema-driven mock endpoint parsed from 5-tuple or 7-tuple (with latency_ms, jitter_ms).
+struct PyMockEndpoint {
+    method: String,
+    path: String,
+    status_code: u16,
+    headers: HashMap<String, String>,
+    body: Vec<u8>,
+    latency_ms: u64,
+    jitter_ms: u64,
+}
+
+impl<'py> FromPyObject<'py> for PyMockEndpoint {
+    fn extract_bound(ob: &Bound<'py, PyAny>) -> PyResult<Self> {
+        if let Ok((method, path, status_code, headers, body, latency_ms, jitter_ms)) = ob
+            .extract::<(
+                String,
+                String,
+                u16,
+                HashMap<String, String>,
+                Vec<u8>,
+                u64,
+                u64,
+            )>()
+        {
+            return Ok(Self {
+                method,
+                path,
+                status_code,
+                headers,
+                body,
+                latency_ms,
+                jitter_ms,
+            });
+        }
+        let (method, path, status_code, headers, body) =
+            ob.extract::<(String, String, u16, HashMap<String, String>, Vec<u8>)>()?;
+        Ok(Self {
+            method,
+            path,
+            status_code,
+            headers,
+            body,
+            latency_ms: 0,
+            jitter_ms: 0,
+        })
+    }
+}
+
+fn build_network_schema(endpoints: Vec<PyMockEndpoint>) -> dry_exec_core::delta::NetworkMockSchema {
+    use dry_exec_core::delta::{MockResponse, NetworkMockSchema};
+
+    let mut schema = NetworkMockSchema::new();
+    for endpoint in endpoints {
+        schema.register_endpoint(
+            endpoint.method,
+            endpoint.path,
+            MockResponse {
+                status_code: endpoint.status_code,
+                headers: endpoint.headers,
+                body: endpoint.body,
+                latency_ms: endpoint.latency_ms,
+                jitter_ms: endpoint.jitter_ms,
+            },
+        );
+    }
+    schema
+}
 
 static CAPTURE_COUNTER: AtomicU64 = AtomicU64::new(0);
 
@@ -188,7 +253,7 @@ fn execute_isolated_action(
     memory_size: usize,
     tmpfs_path: String,
     trigger_blocked_syscall: bool,
-    mock_endpoints: Option<Vec<MockEndpoint>>,
+    mock_endpoints: Option<Vec<PyMockEndpoint>>,
     request_to_trigger: Option<(String, String, String)>,
     decision_thresholds: Option<(usize, usize, f32)>,
     command: Option<Vec<String>>,
@@ -199,7 +264,7 @@ fn execute_isolated_action(
     use dry_exec_core::decision::{evaluate, DeltaSummary, Environment};
     #[cfg(target_os = "linux")]
     use dry_exec_core::delta::AnonymousMemoryRegion;
-    use dry_exec_core::delta::{DeltaCoordinator, MockResponse, NetworkMockSchema};
+    use dry_exec_core::delta::DeltaCoordinator;
     #[cfg(target_os = "linux")]
     use dry_exec_core::delta::{NetworkBoundary, TransparentProxy};
 
@@ -308,18 +373,7 @@ fn execute_isolated_action(
         // is the only way requests originating in that namespace can reach the transparent proxy.
         let network_boundary = match mock_endpoints {
             Some(endpoints) => {
-                let mut schema = NetworkMockSchema::new();
-                for (method, path, status_code, headers, body) in endpoints {
-                    schema.register_endpoint(
-                        method,
-                        path,
-                        MockResponse {
-                            status_code,
-                            headers,
-                            body,
-                        },
-                    );
-                }
+                let schema = build_network_schema(endpoints);
                 let port = TransparentProxy::reserve_loopback_port()
                     .map_err(|e| format!("Network proxy initialization error: {e}"))?;
                 Some(NetworkBoundary { port, schema })
@@ -534,18 +588,7 @@ fn execute_isolated_action(
             .map_err(|e| format!("Filesystem baseline snapshot error: {e}"))?;
 
         let proxy_port = if let Some(endpoints) = mock_endpoints {
-            let mut schema = NetworkMockSchema::new();
-            for (method, path, status_code, headers, body) in endpoints {
-                schema.register_endpoint(
-                    method,
-                    path,
-                    MockResponse {
-                        status_code,
-                        headers,
-                        body,
-                    },
-                );
-            }
+            let schema = build_network_schema(endpoints);
             Some(
                 coordinator
                     .start_network_proxy(schema)

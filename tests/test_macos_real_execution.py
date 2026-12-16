@@ -129,3 +129,40 @@ async def test_macos_credential_paths_are_denied():
             or b"denied" in delta.stdout
             or delta.exit_code != 0
         )
+
+
+@pytest.mark.asyncio
+async def test_macos_proxy_applies_simulated_egress_latency():
+    import time
+    from dry_exec import MockResponse
+
+    env = Environment(
+        name="macos-proxy-latency",
+        allowed_mutation_targets={"*"},
+        allowed_api_endpoints={
+            "GET /v1/slow": MockResponse(
+                status_code=200,
+                body='{"ok":true}',
+                latency_ms=50,
+                jitter_ms=0,
+            )
+        },
+    )
+    action = Action(
+        action_id="macos_latency_006",
+        target_resource="api",
+        mutation_type="call",
+    )
+
+    start = time.monotonic()
+    delta = await DryExecClient().execute_ephemeral_action(
+        env,
+        action,
+        request_to_trigger=("GET", "/v1/slow", ""),
+    )
+    elapsed = time.monotonic() - start
+
+    assert elapsed >= 0.045
+    assert len(delta.network_mutations) == 1
+    assert delta.network_mutations[0].response_status == 200
+    assert delta.network_mutations[0].response_body == b'{"ok":true}'

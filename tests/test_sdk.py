@@ -192,3 +192,62 @@ async def test_assertion_macos_native_execution():
     assert isinstance(delta, StateDelta)
     assert delta.total_bytes_mutated >= 0
     assert delta.duration_nanos > 0
+
+
+@pytest.mark.asyncio
+async def test_mock_response_latency_and_jitter_forwarded_to_ffi():
+    """Verify MockResponse validates latency_ms/jitter_ms and forwards them to FFI."""
+    from pydantic import ValidationError
+
+    with pytest.raises(ValidationError):
+        MockResponse(latency_ms=-1)
+    with pytest.raises(ValidationError):
+        MockResponse(jitter_ms=-5)
+
+    default_mock = MockResponse()
+    assert default_mock.latency_ms == 0
+    assert default_mock.jitter_ms == 0
+
+    mock_ffi = MagicMock()
+    mock_ffi.execute_isolated_action.return_value = {
+        "total_bytes_mutated": 0,
+        "schema_breaches": 0,
+        "duration_nanos": 1000,
+        "stdout": b"",
+        "stderr": b"",
+        "exit_code": 0,
+        "memory_mutations": [],
+        "fs_mutations": [],
+        "network_mutations": [],
+    }
+    env = Environment(
+        name="latency_env",
+        allowed_mutation_targets={"*"},
+        allowed_api_endpoints={
+            "GET /v1/slow": MockResponse(
+                body='{"delayed": true}',
+                latency_ms=40,
+                jitter_ms=10,
+            )
+        },
+    )
+    action = Action(
+        action_id="act_latency_001",
+        target_resource="api",
+        mutation_type="call",
+    )
+
+    await DryExecClient(ffi_module=mock_ffi).execute_ephemeral_action(env, action)
+
+    mock_endpoints = mock_ffi.execute_isolated_action.call_args.args[4]
+    assert mock_endpoints == [
+        (
+            "GET",
+            "/v1/slow",
+            200,
+            {"Content-Type": "application/json"},
+            b'{"delayed": true}',
+            40,
+            10,
+        )
+    ]

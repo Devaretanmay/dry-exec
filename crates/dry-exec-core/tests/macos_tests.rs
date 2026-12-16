@@ -67,6 +67,7 @@ fn test_macos_network_proxy_interception() {
             status_code: 200,
             headers: [("Content-Type".into(), "application/json".into())].into(),
             body: b"{\"status\":\"ok\"}".to_vec(),
+            ..MockResponse::default()
         },
     );
 

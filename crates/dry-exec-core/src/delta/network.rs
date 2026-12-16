@@ -5,10 +5,10 @@ use crate::error::DeltaError;
 use std::collections::{HashMap, HashSet};
 use std::io::{Read, Write};
 use std::net::{TcpListener, TcpStream};
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
-use std::time::Duration;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 /// Deterministic mock response defined by the environment schema.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -16,6 +16,8 @@ pub struct MockResponse {
     pub status_code: u16,
     pub headers: HashMap<String, String>,
     pub body: Vec<u8>,
+    pub latency_ms: u64,
+    pub jitter_ms: u64,
 }
 
 impl Default for MockResponse {
@@ -24,6 +26,8 @@ impl Default for MockResponse {
             status_code: 200,
             headers: HashMap::from([("Content-Type".to_string(), "application/json".to_string())]),
             body: b"{\"status\":\"ok\"}".to_vec(),
+            latency_ms: 0,
+            jitter_ms: 0,
         }
     }
 }
@@ -309,6 +313,65 @@ fn read_request_from<R: Read>(reader: &mut R) -> Option<Vec<u8>> {
     (filled > 0).then(|| buf[..filled].to_vec())
 }
 
+static JITTER_COUNTER: AtomicU64 = AtomicU64::new(1);
+
+fn next_jitter_u64() -> u64 {
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_nanos() as u64)
+        .unwrap_or(0);
+    let seq = JITTER_COUNTER.fetch_add(1, Ordering::Relaxed);
+    let mut z = nanos ^ seq.wrapping_mul(0x9E37_79B9_7F4A_7C15);
+    z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+    z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+    z ^ (z >> 31)
+}
+
+/// Compute simulated network delay in `[latency_ms - jitter_ms, latency_ms + jitter_ms]` clamped at 0.
+pub fn compute_delay(latency_ms: u64, jitter_ms: u64) -> Duration {
+    if latency_ms == 0 && jitter_ms == 0 {
+        return Duration::ZERO;
+    }
+    if jitter_ms == 0 {
+        return Duration::from_millis(latency_ms);
+    }
+    let low = latency_ms.saturating_sub(jitter_ms);
+    let high = latency_ms.saturating_add(jitter_ms);
+    let span = high - low;
+    let offset = match span.checked_add(1) {
+        Some(width) => next_jitter_u64() % width,
+        None => next_jitter_u64(),
+    };
+    Duration::from_millis(low.saturating_add(offset))
+}
+
+fn resolve_mock_response(
+    schema: &NetworkMockSchema,
+    method: &str,
+    url: &str,
+    schema_breaches: &Arc<AtomicUsize>,
+) -> (u16, HashMap<String, String>, Vec<u8>, Duration) {
+    match schema.match_route(method, url) {
+        Some(mock) => (
+            mock.status_code,
+            mock.headers.clone(),
+            mock.body.clone(),
+            compute_delay(mock.latency_ms, mock.jitter_ms),
+        ),
+        None => {
+            schema_breaches.fetch_add(1, Ordering::Relaxed);
+            let mut h = HashMap::new();
+            h.insert("Content-Type".to_string(), "application/json".to_string());
+            (
+                400,
+                h,
+                b"{\"error\":\"Schema boundary breach: unregistered endpoint\"}".to_vec(),
+                Duration::ZERO,
+            )
+        }
+    }
+}
+
 fn mock_response_bytes(
     status_code: u16,
     headers: &HashMap<String, String>,
@@ -398,19 +461,8 @@ fn handle_tls_connection(
         .map(|idx| idx + 4)
         .unwrap_or(raw_request.len());
     let request_body = raw_request[body_offset..].to_vec();
-    let (status_code, response_headers, response_body) = match schema.match_route(&method, &url) {
-        Some(mock) => (mock.status_code, mock.headers.clone(), mock.body.clone()),
-        None => {
-            schema_breaches.fetch_add(1, Ordering::Relaxed);
-            let mut response_headers = HashMap::new();
-            response_headers.insert("Content-Type".to_string(), "application/json".to_string());
-            (
-                400,
-                response_headers,
-                b"{\"error\":\"Schema boundary breach: unregistered endpoint\"}".to_vec(),
-            )
-        }
-    };
+    let (status_code, response_headers, response_body, delay) =
+        resolve_mock_response(schema, &method, &url, schema_breaches);
     intercepted.lock().unwrap().push(InterceptedRequest {
         method,
         url,
@@ -419,6 +471,9 @@ fn handle_tls_connection(
         response_status: status_code,
         response_body: response_body.clone(),
     });
+    if !delay.is_zero() {
+        thread::sleep(delay);
+    }
     let _ = tls.write_all(&mock_response_bytes(
         status_code,
         &response_headers,
@@ -522,20 +577,8 @@ fn handle_connection(
     };
 
     // Evaluate against schema-driven routes
-    let (status_code, response_headers, response_body) = match schema.match_route(&method, &url) {
-        Some(mock) => (mock.status_code, mock.headers.clone(), mock.body.clone()),
-        None => {
-            // Unregistered route rejected at boundary
-            schema_breaches.fetch_add(1, Ordering::Relaxed);
-            let mut h = HashMap::new();
-            h.insert("Content-Type".to_string(), "application/json".to_string());
-            (
-                400,
-                h,
-                b"{\"error\":\"Schema boundary breach: unregistered endpoint\"}".to_vec(),
-            )
-        }
-    };
+    let (status_code, response_headers, response_body, delay) =
+        resolve_mock_response(schema, &method, &url, schema_breaches);
 
     // Record before writing so a client that drains immediately after observing the response
     // cannot race the ledger update.
@@ -547,6 +590,9 @@ fn handle_connection(
         response_status: status_code,
         response_body: response_body.clone(),
     });
+    if !delay.is_zero() {
+        thread::sleep(delay);
+    }
     let _ = stream.write_all(&mock_response_bytes(
         status_code,
         &response_headers,
@@ -660,5 +706,49 @@ mod tests {
         let mut response = [0u8; 64];
         let count = stream.read(&mut response).unwrap();
         assert!(String::from_utf8_lossy(&response[..count]).contains("200 Connection Established"));
+    }
+
+    #[test]
+    fn compute_delay_honors_latency_and_jitter_bounds() {
+        assert_eq!(compute_delay(0, 0), Duration::ZERO);
+        assert_eq!(compute_delay(45, 0), Duration::from_millis(45));
+
+        for _ in 0..100 {
+            let d = compute_delay(50, 20);
+            assert!(d >= Duration::from_millis(30) && d <= Duration::from_millis(70));
+
+            let clamped = compute_delay(5, 20);
+            assert!(clamped <= Duration::from_millis(25));
+        }
+    }
+
+    #[test]
+    fn proxy_applies_configured_egress_latency() {
+        let mut schema = NetworkMockSchema::new();
+        schema.register_endpoint(
+            "GET",
+            "/v1/slow",
+            MockResponse {
+                latency_ms: 45,
+                jitter_ms: 0,
+                ..MockResponse::default()
+            },
+        );
+        let proxy = TransparentProxy::start(schema).unwrap();
+        let start = std::time::Instant::now();
+        let mut stream = TcpStream::connect(("127.0.0.1", proxy.port())).unwrap();
+        stream
+            .write_all(b"GET /v1/slow HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n")
+            .unwrap();
+        let mut response = Vec::new();
+        stream.read_to_end(&mut response).unwrap();
+        let elapsed = start.elapsed();
+
+        assert!(String::from_utf8_lossy(&response).contains("200 OK"));
+        assert!(
+            elapsed >= Duration::from_millis(40),
+            "expected simulated delay >= 40ms, observed {elapsed:?}"
+        );
+        assert_eq!(proxy.drain_intercepted().len(), 1);
     }
 }

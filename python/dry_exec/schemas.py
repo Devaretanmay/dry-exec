@@ -35,6 +35,16 @@ class MockResponse(BaseModel):
         default='{"status": "ok"}',
         description="Deterministic mock payload returned by the transparent proxy",
     )
+    latency_ms: int = Field(
+        default=0,
+        ge=0,
+        description="Base simulated egress delay in milliseconds before returning the mock response",
+    )
+    jitter_ms: int = Field(
+        default=0,
+        ge=0,
+        description="Maximum +/- jitter in milliseconds applied around latency_ms",
+    )
 
 
 class Action(BaseModel):
