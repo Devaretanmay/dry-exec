@@ -412,6 +412,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "dry-exec-c"
+version = "0.1.0"
+dependencies = [
+ "dry-exec-core",
+ "libc",
+ "tempfile",
+]
+
+[[package]]
 name = "dry-exec-core"
 version = "0.1.0"
 dependencies = [

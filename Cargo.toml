@@ -1,6 +1,7 @@
 [workspace]
 members = [
     "crates/dry-exec-core",
+    "crates/dry-exec-c",
     "crates/dry-exec-pyo3",
 ]
 resolver = "2"
