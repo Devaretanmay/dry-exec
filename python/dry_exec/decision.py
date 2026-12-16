@@ -31,7 +31,7 @@ def enforce_escalation(
     receipt: Optional[DecisionReceipt], *, force: bool = False
 ) -> None:
     """Halts control flow unless the receipt routes to auto-commit or the commit is forced."""
-    if not is_escalated(receipt) or force:
+    if receipt is None or receipt.noul_trigger is not Noul.ESCALATE or force:
         return
     raise DecisionEscalationError(
         message=receipt.reason,

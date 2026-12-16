@@ -3,8 +3,9 @@
 import json
 import os
 from typing import Any, Callable, Dict, List, Optional
+from pydantic import ValidationError
 from dry_exec.client import DryExecClient
-from dry_exec.decision import is_escalated
+from dry_exec.decision import enforce_escalation
 from dry_exec.exceptions import (
     DecisionEscalationError,
     DryExecError,
@@ -74,7 +75,7 @@ class Agent:
         api_key = os.environ.get("OPENAI_API_KEY")
         if api_key:
             try:
-                import openai
+                import openai  # type: ignore[import-not-found]
 
                 client = openai.OpenAI(api_key=api_key)
 
@@ -129,7 +130,7 @@ class Agent:
             try:
                 action_data = json.loads(llm_response_text)
                 action = Action(**action_data)
-            except Exception as e:
+            except (json.JSONDecodeError, TypeError, ValidationError) as e:
                 err_msg = f"Failed to parse proposal into Action schema: {e}"
                 error_history.append(err_msg)
                 conversation_history.append(
@@ -168,13 +169,7 @@ class Agent:
                     self.logger.render_decision(delta.decision)
 
                 # System-One routing: escalation halts the loop unless the commit is forced
-                if is_escalated(delta.decision) and not force:
-                    raise DecisionEscalationError(
-                        message=delta.decision.reason,
-                        risk_score=delta.decision.risk_score,
-                        reason=delta.decision.reason,
-                        choice=delta.decision.choice.value,
-                    )
+                enforce_escalation(delta.decision, force=force)
 
                 routing = (
                     delta.decision.noul_trigger.value
@@ -265,15 +260,15 @@ class Agent:
     def _default_mock_llm(self, task: str, history: List[Dict[str, str]]) -> str:
         """Deterministic fallback LLM generator demonstrating proposal and self-correction."""
         last_message = history[-1]["content"] if history else ""
+        allowed = (
+            "default_resource"
+            if "*" in self.environment.allowed_mutation_targets
+            else next(iter(self.environment.allowed_mutation_targets))
+        )
         if (
             "Schema boundary violation" in last_message
             or "Execution failed" in last_message
         ):
-            allowed = (
-                "default_resource"
-                if "*" in self.environment.allowed_mutation_targets
-                else list(self.environment.allowed_mutation_targets)[0]
-            )
             return json.dumps(
                 {
                     "action_id": "act_corrected_02",
@@ -283,11 +278,6 @@ class Agent:
                 }
             )
 
-        allowed = (
-            "default_resource"
-            if "*" in self.environment.allowed_mutation_targets
-            else list(self.environment.allowed_mutation_targets)[0]
-        )
         return json.dumps(
             {
                 "action_id": "act_initial_01",

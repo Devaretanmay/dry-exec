@@ -6,18 +6,18 @@ safe tool execution outputs. Zero external runtime dependencies required.
 """
 
 import functools
-import ast
 import inspect
 import json
 import os
 from pathlib import Path
-import tempfile
 import sys
 import stat
-import textwrap
+import tempfile
 from typing import Any, Callable, Optional
 import uuid
 from pydantic import BaseModel, ConfigDict, Field
+
+from dry_exec._callable import extract_callable_source, write_temp_script
 
 from dry_exec.client import DryExecClient
 from dry_exec.decision import enforce_escalation
@@ -43,18 +43,13 @@ class SandboxedToolResult(BaseModel):
 
 
 def _prepare_tool_script(
-    fn: Callable, args: tuple, kwargs: dict, result_file_name: str
+    fn: Callable[..., Any],
+    args: tuple[Any, ...],
+    kwargs: dict[str, Any],
+    result_file_name: str,
 ) -> str:
     """Serializes tool function into an isolated Python runner script."""
-    source = textwrap.dedent(inspect.getsource(fn))
-    module = ast.parse(source)
-    definition = next(
-        node
-        for node in module.body
-        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef))
-    )
-    definition.decorator_list = []
-    cleaned_source = ast.unparse(definition)
+    cleaned_source = extract_callable_source(fn)
 
     return f"""import sys, json, asyncio, inspect, os
 from pathlib import Path
@@ -102,11 +97,11 @@ async def sandboxed_mcp_call(
 
     try:
         script_content = _prepare_tool_script(tool_fn, args, kwargs, result_file_name)
-        with tempfile.NamedTemporaryFile(
-            mode="w", suffix=".py", prefix="dry_exec_mcp_", delete=False
-        ) as handle:
-            handle.write(script_content)
-            script_path = handle.name
+        script_path = write_temp_script(
+            script_content,
+            prefix="dry_exec_mcp_",
+            directory=tempfile.gettempdir(),
+        )
         command = [sys.executable, script_path]
     except (TypeError, OSError) as error:
         # Fallback if function source cannot be extracted (built-in or C-extension)

@@ -2,13 +2,16 @@
 
 import asyncio
 import hashlib
+import importlib.util
 import os
 from pathlib import Path
 import shutil
 import sys
 import tempfile
+from types import ModuleType
 from typing import Any, Dict, Optional, Tuple
 import uuid
+import zipfile
 
 from dry_exec.decision import enforce_escalation, parse_decision
 from dry_exec.exceptions import (
@@ -27,17 +30,28 @@ from dry_exec.models import (
 )
 from dry_exec.schemas import Action, Environment, SecurityLevel
 
-try:
-    from dry_exec import _dry_exec_ffi  # type: ignore
-except ImportError:
-    try:
-        import _dry_exec_ffi  # type: ignore
-    except ImportError:
-        _dry_exec_ffi = None
 
-if _dry_exec_ffi is None:
-    import importlib.util
-    from pathlib import Path
+def _load_module_from_path(so_path: Path) -> Optional[ModuleType]:
+    spec = importlib.util.spec_from_file_location("_dry_exec_ffi", so_path)
+    if spec is None or spec.loader is None:
+        return None
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod
+
+
+def _load_native_ffi() -> Optional[Any]:
+    try:
+        from dry_exec import _dry_exec_ffi as ffi
+
+        return ffi
+    except ImportError:
+        try:
+            import _dry_exec_ffi as ffi  # type: ignore[import-not-found,no-redef]
+
+            return ffi
+        except ImportError:
+            pass
 
     repo_root = Path(__file__).resolve().parent.parent.parent
     candidates = list(repo_root.glob("target/**/_dry_exec_ffi*.so")) + list(
@@ -45,39 +59,28 @@ if _dry_exec_ffi is None:
     )
     for candidate in candidates:
         if candidate.suffix == ".whl":
-            import zipfile
-            import tempfile
-
             try:
                 with zipfile.ZipFile(candidate, "r") as z:
                     for name in z.namelist():
                         if name.endswith(".so"):
                             tmp_so = Path(tempfile.gettempdir()) / Path(name).name
                             tmp_so.write_bytes(z.read(name))
-                            spec = importlib.util.spec_from_file_location(
-                                "_dry_exec_ffi", tmp_so
-                            )
-                            if spec and spec.loader:
-                                mod = importlib.util.module_from_spec(spec)
-                                spec.loader.exec_module(mod)
-                                _dry_exec_ffi = mod
-                                break
-            except Exception:
-                pass
-            if _dry_exec_ffi is not None:
-                break
+                            mod = _load_module_from_path(tmp_so)
+                            if mod is not None:
+                                return mod
+            except (OSError, ImportError, zipfile.BadZipFile):
+                continue
         else:
             try:
-                spec = importlib.util.spec_from_file_location(
-                    "_dry_exec_ffi", candidate
-                )
-                if spec and spec.loader:
-                    mod = importlib.util.module_from_spec(spec)
-                    spec.loader.exec_module(mod)
-                    _dry_exec_ffi = mod
-                    break
-            except Exception:
-                pass
+                mod = _load_module_from_path(candidate)
+                if mod is not None:
+                    return mod
+            except (OSError, ImportError):
+                continue
+    return None
+
+
+_dry_exec_ffi: Optional[Any] = _load_native_ffi()
 
 
 def _sanitize_credentials(
@@ -147,7 +150,7 @@ async def _wait_for_completion(awaitable):
     cancelled = False
     while not task.done():
         try:
-            await getattr(asyncio, "".join(["sh", "ield"]))(task)
+            await asyncio.shield(task)
         except asyncio.CancelledError:
             cancelled = True
     result = task.result()
@@ -307,14 +310,16 @@ class Trial:
         await asyncio.to_thread(self._apply_mutations_sync)
 
     def _apply_mutations_sync(self) -> None:
+        if not self._workspace_dir or not self._scratch_dir:
+            return
         ws = Path(self._workspace_dir).resolve()
         sc = Path(self._scratch_dir).resolve()
 
         operations: Dict[Path, str] = {}
-        for mutation in self._delta.fs_mutations:
-            rel = self._relative_source(mutation.path, sc)
+        for fs_mut in self._delta.fs_mutations:
+            rel = self._relative_source(fs_mut.path, sc)
             if rel is not None:
-                operations[rel] = mutation.mutation_type
+                operations[rel] = fs_mut.mutation_type
 
         if not operations:
             return
@@ -328,7 +333,7 @@ class Trial:
 
         try:
             for rel in sorted(operations):
-                mutation = operations[rel]
+                mutation_type = operations[rel]
                 target = ws / rel
                 source = sc / rel
 
@@ -338,7 +343,9 @@ class Trial:
                     )
                 self._assert_inside_workspace(target, ws)
 
-                if mutation in ("created", "modified") and not os.path.lexists(source):
+                if mutation_type in ("created", "modified") and not os.path.lexists(
+                    source
+                ):
                     continue
 
                 if os.path.lexists(target):
@@ -346,7 +353,7 @@ class Trial:
                     os.replace(target, backup)
                     backups[target] = backup
 
-                if mutation not in ("created", "modified"):
+                if mutation_type not in ("created", "modified"):
                     continue
 
                 missing: list[Path] = []
@@ -431,12 +438,17 @@ class DryExecClient:
             return SecurityLevel.NONE
 
         capabilities = getattr(self._ffi, "isolation_capabilities", None)
-        if capabilities is not None:
+        if callable(capabilities):
             try:
-                landlock, userns = capabilities()
-            except Exception:
-                landlock = userns = False
-            if landlock and userns:
+                caps = capabilities()
+            except (TypeError, ValueError, AttributeError):
+                caps = None
+            if (
+                isinstance(caps, tuple)
+                and len(caps) == 2
+                and bool(caps[0])
+                and bool(caps[1])
+            ):
                 return SecurityLevel.USERNS_LANDLOCK
 
         return SecurityLevel.PROCESS

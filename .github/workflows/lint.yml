@@ -17,13 +17,15 @@ jobs:
         with:
           python-version: "3.11"
       - name: Install Linting Tools
-        run: pip install --no-cache-dir "ruff==0.16.8" "black==26.5.1"
+        run: pip install --no-cache-dir "ruff==0.16.8" "black==26.5.1" "mypy>=1.10" "pydantic>=2.0"
       - name: Check Ruff Formatting and Lint
         run: |
           ruff check .
           ruff format --check .
       - name: Check Black Formatting
         run: black --check .
+      - name: Run Static Type Check (mypy)
+        run: mypy
 
   rust-lint:
     name: Rust Linting (fmt & clippy)
@@ -39,3 +41,5 @@ jobs:
         run: cargo fmt --all -- --check
       - name: Run Clippy
         run: cargo clippy --workspace --tests --target x86_64-unknown-linux-gnu -- -D warnings
+      - name: Run Repository Lint Gate
+        run: ./scripts/lint.sh

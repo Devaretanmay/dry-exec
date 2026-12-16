@@ -1,16 +1,15 @@
 """dry-exec: Ephemeral execution primitive for deterministic state exploration."""
 
 import asyncio
-import ast
 import concurrent.futures
 import functools
 import inspect
 import os
-import textwrap
-import tempfile
 import sys
 import uuid
-from typing import Callable, Optional, Set, Union
+from typing import Any, Callable, Coroutine, Optional, Set, Tuple, TypeVar, Union
+
+from dry_exec._callable import extract_callable_source, write_temp_script
 
 from dry_exec.agent import Agent, AgentExecutionResult, DryExecAgent
 from dry_exec.client import DryExecClient, Trial
@@ -44,8 +43,10 @@ from dry_exec.models import (
 )
 from dry_exec.schemas import Action, Environment, MockResponse, SecurityLevel
 
+_T = TypeVar("_T")
 
-def _exec_coro_safely(coro):
+
+def _exec_coro_safely(coro: Coroutine[Any, Any, _T]) -> _T:
     """Executes a coroutine safely whether inside or outside an active event loop."""
     try:
         loop = asyncio.get_running_loop()
@@ -59,30 +60,44 @@ def _exec_coro_safely(coro):
     return asyncio.run(coro)
 
 
-def _callable_command(fn: Callable, args, kwargs):
+def _callable_command(
+    fn: Callable[..., Any], args: Tuple[Any, ...], kwargs: dict[str, Any]
+) -> Tuple[list[str], str]:
     """Create a short-lived Python worker script for isolated execution."""
-    source = textwrap.dedent(inspect.getsource(fn))
-    module = ast.parse(source)
-    definition = next(
-        node
-        for node in module.body
-        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef))
-    )
-    definition.decorator_list = []
-    source = ast.unparse(definition)
+    source = extract_callable_source(fn)
     invocation = f"{fn.__name__}(*{args!r}, **{kwargs!r})"
     if inspect.iscoroutinefunction(fn):
         invocation = f"asyncio.run({invocation})"
     script = f"import asyncio\n{source}\n\n{invocation}\n"
-    handle = tempfile.NamedTemporaryFile(
-        mode="w", suffix=".py", prefix="dry_exec_callable_", delete=False
-    )
-    try:
-        handle.write(script)
-        path = handle.name
-    finally:
-        handle.close()
+    path = write_temp_script(script, prefix="dry_exec_callable_")
     return [sys.executable, path], path
+
+
+def _prepare_callable_action(
+    fn: Callable[..., Any],
+    target_name: str,
+    args: Tuple[Any, ...],
+    kwargs: dict[str, Any],
+) -> Tuple[Action, str]:
+    command, script_path = _callable_command(fn, args, kwargs)
+    action = Action(
+        action_id=f"act_{target_name}_{uuid.uuid4().hex[:6]}",
+        target_resource=target_name,
+        mutation_type="execute",
+        payload={
+            "args": [str(a) for a in args],
+            "kwargs": {k: str(v) for k, v in kwargs.items()},
+            "command": command,
+        },
+    )
+    return action, script_path
+
+
+def _unlink_silent(path: str) -> None:
+    try:
+        os.unlink(path)
+    except FileNotFoundError:
+        pass
 
 
 async def _execute_with_workspace(
@@ -154,17 +169,9 @@ def dry_run(
         if inspect.iscoroutinefunction(fn):
 
             @functools.wraps(fn)
-            async def async_wrapper(*args, **kwargs) -> StateDelta:
-                command, script_path = _callable_command(fn, args, kwargs)
-                action = Action(
-                    action_id=f"act_{target_name}_{uuid.uuid4().hex[:6]}",
-                    target_resource=target_name,
-                    mutation_type="execute",
-                    payload={
-                        "args": [str(a) for a in args],
-                        "kwargs": {k: str(v) for k, v in kwargs.items()},
-                        "command": command,
-                    },
+            async def async_wrapper(*args: Any, **kwargs: Any) -> StateDelta:
+                action, script_path = _prepare_callable_action(
+                    fn, target_name, args, kwargs
                 )
                 try:
                     return await _execute_with_workspace(
@@ -175,26 +182,15 @@ def dry_run(
                         commit,
                     )
                 finally:
-                    try:
-                        os.unlink(script_path)
-                    except FileNotFoundError:
-                        pass
+                    _unlink_silent(script_path)
 
             return async_wrapper
         else:
 
             @functools.wraps(fn)
-            def sync_wrapper(*args, **kwargs) -> StateDelta:
-                command, script_path = _callable_command(fn, args, kwargs)
-                action = Action(
-                    action_id=f"act_{target_name}_{uuid.uuid4().hex[:6]}",
-                    target_resource=target_name,
-                    mutation_type="execute",
-                    payload={
-                        "args": [str(a) for a in args],
-                        "kwargs": {k: str(v) for k, v in kwargs.items()},
-                        "command": command,
-                    },
+            def sync_wrapper(*args: Any, **kwargs: Any) -> StateDelta:
+                action, script_path = _prepare_callable_action(
+                    fn, target_name, args, kwargs
                 )
                 try:
                     return _exec_coro_safely(
@@ -207,10 +203,7 @@ def dry_run(
                         )
                     )
                 finally:
-                    try:
-                        os.unlink(script_path)
-                    except FileNotFoundError:
-                        pass
+                    _unlink_silent(script_path)
 
             return sync_wrapper
 
