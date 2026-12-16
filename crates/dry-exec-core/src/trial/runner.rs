@@ -186,11 +186,17 @@ fn execute_isolated_on_platform(
     if ephemeral_canonical != scratch_canonical {
         allowed_write_paths.push(ephemeral_canonical);
     }
-    let seatbelt_config = SeatbeltConfig {
+    let mut seatbelt_config = SeatbeltConfig {
         allowed_write_paths,
         loopback_proxy_port: proxy_port,
         ..SeatbeltConfig::default()
     };
+    seatbelt_config
+        .allowed_read_paths
+        .extend(config.extra_read_paths.iter().cloned());
+    seatbelt_config
+        .allowed_exec_paths
+        .extend(config.extra_exec_paths.iter().cloned());
     let proxy_url = proxy_port.map(|p| format!("http://127.0.0.1:{p}"));
 
     let limits = MacosCommandLimits {

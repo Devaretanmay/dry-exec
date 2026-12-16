@@ -140,6 +140,10 @@ pub struct TrialConfig {
     pub minimum_security_level: SecurityLevel,
     /// Whether to attempt rootless Linux user namespaces.
     pub rootless: bool,
+    /// Additional host read paths permitted in sandbox (e.g. active Python virtualenv prefix on macOS).
+    pub extra_read_paths: Vec<PathBuf>,
+    /// Additional host executable paths permitted in sandbox (e.g. active Python binary on macOS).
+    pub extra_exec_paths: Vec<PathBuf>,
     /// Execution resource and capture bounds.
     pub limits: ResourceLimits,
 }
@@ -156,6 +160,8 @@ impl TrialConfig {
             auto_commit_threshold: DEFAULT_AUTO_COMMIT_THRESHOLD,
             minimum_security_level: SecurityLevel::Process,
             rootless: false,
+            extra_read_paths: Vec::new(),
+            extra_exec_paths: Vec::new(),
             limits: ResourceLimits::default(),
         }
     }

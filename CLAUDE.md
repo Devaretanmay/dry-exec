@@ -14,11 +14,10 @@
   - Copy-on-Write (CoW) memory mapping (`MAP_PRIVATE`).
   - Kernel soft-dirty bitfield tracking via `/proc/[pid]/pagemap` in $O(P_{\text{dirty}})$ time.
   - Ephemeral `tmpfs` inode diffing for filesystem mutations on Linux; APFS `clonefile` baseline diffing on macOS.
-- **Loop 3: Type-Safe Python SDK & PyO3 FFI** (`crates/dry-exec-pyo3/`, `python/dry_exec/`):
-  - Pydantic V2 synchronous schema validation (`Environment`, `Action`, `MockResponse`, `SecurityLevel`) plus System-One `DecisionReceipt` (`decision.py`) and state models (`models.py`).
-  - AST callable extraction and literal-argument validation (`_callable.py`) shared across `DryExecClient` and `sandboxed_mcp_call`.
-  - Non-blocking PyO3 FFI bridge releasing Python GIL via `py.allow_threads` with typed stub (`_dry_exec_ffi.pyi`) and PEP 561 `py.typed` marker.
-  - Structured exception hierarchy (`SyscallBoundaryError`, `SchemaViolationError`, `IsolationSetupError`, `DecisionEscalationError`, `StateDeltaComputationError`).
+- **Loop 3: Shared Trial Engine, C ABI (`libdryexec`) & PyO3 FFI** (`crates/dry-exec-core/src/trial/`, `crates/dry-exec-c/`, `include/dryexec.h`, `crates/dry-exec-pyo3/`, `python/dry_exec/`):
+  - `dry_exec_core::trial` owns cross-platform isolated command orchestration, stale-workspace conflict detection, persistent journaled commit/recovery, and 7-state lifecycle (`PendingReview`, `Committed`, `RolledBack`, `RecoveryNeeded`, etc.) preserving the calibrated `0.5` risk threshold.
+  - `crates/dry-exec-c` exposes zero-Python C99 `libdryexec` (`cdylib` + `staticlib`) with `cbindgen`-generated `include/dryexec.h` (verified in CI for header drift), ABI/struct-size validation, explicit approval semantics, resource limits, and capture-completeness/truncation metadata.
+  - Non-blocking PyO3 FFI bridge releasing Python GIL via `py.allow_threads` with `NativeTrial` delegating workspace trials to `dry_exec_core::trial`, typed stub (`_dry_exec_ffi.pyi`), and PEP 561 `py.typed` marker.
 - **Loop 4: Transparent Network Proxy** (`crates/dry-exec-core/src/delta/network.rs`):
   - Loopback network namespace redirection.
   - Deterministic schema mocking with per-route `latency_ms`/`jitter_ms` egress simulation, CRLF header sanitization, 500ms timeout bound, and `503` backpressure on connection limit.

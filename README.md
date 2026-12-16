@@ -310,6 +310,35 @@ cargo check -p dry-exec-core --features laya
 | [`api_payment_exploration.py`](examples/api_payment_exploration.py) | Payment API exploration with mock interception |
 | [`langchain_tool.py`](examples/integrations/langchain_tool.py) | LangChain tool wrapper |
 
+### Native C99 embedding (`libdryexec`)
+
+Build `libdryexec` (`target/release/libdryexec.{dylib,so,a}`) with zero Python dependency and link against `include/dryexec.h` *(C ABI marked experimental prior to v1.0)*:
+
+```c
+#include "dryexec.h"
+
+DryexecTrialOptions opts;
+dryexec_trial_options_init(&opts, sizeof(opts));
+const char *argv[] = {"/bin/sh", "-c", "printf after > state.txt; rm keep.txt"};
+opts.workspace_dir = "./my_project";
+opts.argv = argv;
+opts.argc = 3;
+
+DryexecTrial *trial = NULL;
+DryexecError *err = NULL;
+if (dryexec_trial_run(&opts, &trial, &err) == DRYEXEC_STATUS_OK) {
+    /* Inspect diffs while ./my_project stays untouched, then decide */
+    dryexec_trial_commit(trial, DRYEXEC_COMMIT_AUTHORIZATION_NORMAL, &err);
+    dryexec_trial_free(trial);
+}
+```
+
+Verify both C99 (dynamic + static) and C++17 integration cleanly:
+
+```bash
+./scripts/test-c.sh
+```
+
 ---
 
 ## Verification

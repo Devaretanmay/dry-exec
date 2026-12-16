@@ -54,6 +54,8 @@ jobs:
         run: |
           source .venv/bin/activate
           python -m pytest tests/ -v
+      - name: macOS Standalone C99/C++17 libdryexec Verification
+        run: ./scripts/test-c.sh
 
   container-verification-matrix:
     name: Linux Kernel Boundary & Python SDK

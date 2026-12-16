@@ -17,6 +17,14 @@ class SchemaViolationError(Exception):
     invalid_target: str
     violation_type: str
 
+class NativeTrial:
+    @property
+    def scratch_dir(self) -> str: ...
+    @property
+    def state(self) -> str: ...
+    def commit(self, force: bool = False) -> None: ...
+    def rollback(self) -> None: ...
+
 def execute_isolated_action(
     action_json: str,
     memory_size: int,
@@ -32,5 +40,18 @@ def execute_isolated_action(
     workspace_root: Optional[str] = None,
     rootless: bool = False,
 ) -> Dict[str, Any]: ...
+def run_native_trial(
+    action_json: str,
+    memory_size: int,
+    mock_endpoints: Optional[
+        Sequence[MockEndpointTuple | LegacyMockEndpointTuple]
+    ] = None,
+    decision_thresholds: Optional[Tuple[int, int, float]] = None,
+    command: Optional[List[str]] = None,
+    allowed_targets: Optional[List[str]] = None,
+    workspace_dir: Optional[str] = None,
+    rootless: bool = False,
+) -> Tuple[Dict[str, Any], NativeTrial]: ...
+def recover_workspace_journals(workspace_dir: str) -> int: ...
 def isolation_capabilities() -> Tuple[bool, bool]: ...
 def clone_directory(src: str, dst: str) -> None: ...

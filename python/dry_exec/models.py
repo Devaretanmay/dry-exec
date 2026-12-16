@@ -79,6 +79,32 @@ class FsMutation(BaseModel):
         default=False,
         description="Whether the mutation targets persistent execution hooks outside the turn perimeter",
     )
+    original_size: Optional[int] = Field(
+        default=None, description="Full pre-execution baseline size in bytes"
+    )
+    mutated_size: Optional[int] = Field(
+        default=None, description="Full post-execution mutated size in bytes"
+    )
+    captured_original_bytes: Optional[int] = Field(
+        default=None, description="Captured prefix length for the baseline file"
+    )
+    captured_mutated_bytes: Optional[int] = Field(
+        default=None, description="Captured prefix length for the mutated file"
+    )
+    capture_complete: Optional[bool] = Field(
+        default=None,
+        description="True when captured byte deltas contain complete file contents without truncation",
+    )
+    truncated: bool = Field(
+        default=False,
+        description="Whether captured byte deltas were truncated by max_capture_bytes",
+    )
+    original_sha256: Optional[str] = Field(
+        default=None, description="Hex-encoded SHA-256 digest of the baseline file"
+    )
+    mutated_sha256: Optional[str] = Field(
+        default=None, description="Hex-encoded SHA-256 digest of the mutated file"
+    )
 
 
 class InterceptedRequest(BaseModel):
@@ -133,6 +159,12 @@ class StateDelta(BaseModel):
     )
     stdout: bytes = Field(default=b"", description="Captured isolated stdout")
     stderr: bytes = Field(default=b"", description="Captured isolated stderr")
+    stdout_truncated: bool = Field(
+        default=False, description="Whether captured stdout was bounded and truncated"
+    )
+    stderr_truncated: bool = Field(
+        default=False, description="Whether captured stderr was bounded and truncated"
+    )
     exit_code: int = Field(default=0, description="Isolated action exit status")
     decision: Optional[DecisionReceipt] = Field(
         default=None,

@@ -160,7 +160,7 @@ async def _wait_for_completion(awaitable):
 
 
 class Trial:
-    """Ephemeral trial execution primitive supporting atomic commit and rollback."""
+    """Ephemeral trial execution primitive supporting journaled commit and rollback."""
 
     def __init__(
         self,
@@ -171,6 +171,7 @@ class Trial:
         workspace_dir: Optional[str] = None,
         ephemeral_dir: Optional[str] = None,
         trial_root: Optional[str] = None,
+        _native_trial: Optional[Any] = None,
     ):
         self._delta = delta
         self._environment = environment
@@ -179,6 +180,7 @@ class Trial:
         self._workspace_dir = workspace_dir
         self._ephemeral_dir = ephemeral_dir
         self._trial_root = trial_root
+        self._native_trial = _native_trial
         self._committed = False
         self._rolled_back = False
         self._lifecycle_lock = asyncio.Lock()
@@ -222,6 +224,13 @@ class Trial:
 
         enforce_escalation(self._delta.decision, force=force)
 
+        if self._native_trial is not None:
+            await _wait_for_completion(
+                asyncio.to_thread(self._native_trial.commit, force)
+            )
+            self._committed = True
+            return
+
         if self._workspace_dir and self._scratch_dir:
             await self._apply_mutations_to_workspace()
 
@@ -233,6 +242,10 @@ class Trial:
         async with self._lifecycle_lock:
             if self._rolled_back or self._committed:
                 return
+            if self._native_trial is not None:
+                await _wait_for_completion(
+                    asyncio.to_thread(self._native_trial.rollback)
+                )
             self._rolled_back = True
             self._cleanup_scratch()
 
@@ -479,111 +492,67 @@ class DryExecClient:
             request_to_trigger=request_to_trigger,
         )
 
-    async def _execute_internal(
-        self,
+    @staticmethod
+    def _build_mock_endpoint_tuples(
         environment: Environment,
-        action: Action,
-        trigger_blocked_syscall: bool = False,
-        request_to_trigger: Optional[Tuple[str, str, str]] = None,
-        workspace_root: Optional[str] = None,
-    ) -> StateDelta:
-        # 1. Synchronous schema validation gatekeeping (pre-execution boundary)
-        self._assert_security_level(environment)
-        environment.validate_action(action)
-
-        if self._ffi is None:
-            raise IsolationSetupError(
-                "Rust FFI primitive _dry_exec_ffi is not loaded. "
-                "Ensure native extension is built ('maturin build' or 'pip install .')."
-            )
-
-        # 2. Package schema-driven mock endpoints for transparent network proxy
-        mock_endpoints_tuples = None
-        if environment.allowed_api_endpoints:
-            mock_endpoints_tuples = []
-            for route_key, mock_resp in environment.allowed_api_endpoints.items():
-                parts = route_key.strip().split(maxsplit=1)
-                method = parts[0].upper() if len(parts) > 0 else "GET"
-                path = parts[1] if len(parts) > 1 else "/"
-                mock_endpoints_tuples.append(
-                    (
-                        method,
-                        path,
-                        mock_resp.status_code,
-                        mock_resp.headers,
-                        mock_resp.body.encode("utf-8"),
-                        mock_resp.latency_ms,
-                        mock_resp.jitter_ms,
-                    )
+    ) -> Optional[list[Tuple[Any, ...]]]:
+        if not environment.allowed_api_endpoints:
+            return None
+        mock_endpoints_tuples: list[Tuple[Any, ...]] = []
+        for route_key, mock_resp in environment.allowed_api_endpoints.items():
+            parts = route_key.strip().split(maxsplit=1)
+            method = parts[0].upper() if parts else "GET"
+            path = parts[1] if len(parts) > 1 else "/"
+            mock_endpoints_tuples.append(
+                (
+                    method,
+                    path,
+                    mock_resp.status_code,
+                    mock_resp.headers,
+                    mock_resp.body.encode("utf-8"),
+                    mock_resp.latency_ms,
+                    mock_resp.jitter_ms,
                 )
+            )
+        return mock_endpoints_tuples
 
-        action_payload_json = action.model_dump_json()
-        tmpfs_path = (
-            environment.allowed_filesystem_roots[0]
-            if environment.allowed_filesystem_roots
-            else "/tmp/dry_exec_ephemeral"
-        )
-
-        # Calibrated thresholds evaluated by the Rust System-One decision layer in the same
-        # crossing that produces the state delta.
-        decision_thresholds = (
-            environment.max_mutated_bytes,
-            environment.max_network_calls,
-            environment.max_risk_threshold,
-        )
-
+    @staticmethod
+    def _extract_command(action: Action) -> Optional[list[str]]:
         raw_command = action.payload.get("command")
-        command = None
         if isinstance(raw_command, list):
-            command = [str(part) for part in raw_command]
-        elif isinstance(raw_command, str) and raw_command.strip():
-            command = ["/bin/sh", "-c", raw_command]
+            return [str(part) for part in raw_command]
+        if isinstance(raw_command, str) and raw_command.strip():
+            return ["/bin/sh", "-c", raw_command]
+        return None
 
-        # 3. Asynchronously dispatch blocking kernel operations to maintain event loop liveness
-        try:
-            raw_delta: Dict[str, Any] = await _wait_for_completion(
-                asyncio.to_thread(
-                    self._ffi.execute_isolated_action,
-                    action_payload_json,
-                    environment.memory_limit_bytes,
-                    tmpfs_path,
-                    trigger_blocked_syscall,
-                    mock_endpoints_tuples,
-                    request_to_trigger,
-                    decision_thresholds,
-                    command,
-                    sorted(environment.allowed_mutation_targets),
-                    workspace_root,
-                    environment.minimum_security_level == SecurityLevel.USERNS_LANDLOCK,
-                )
+    @staticmethod
+    def _map_ffi_exception(exc: Exception) -> Exception:
+        exc_type = type(exc).__name__
+        if exc_type == "SyscallBoundaryError" or hasattr(exc, "syscall_nr"):
+            syscall_nr = getattr(exc, "syscall_nr", 0)
+            ip = getattr(exc, "instruction_pointer", 0)
+            return SyscallBoundaryError(
+                str(exc), syscall_nr=syscall_nr, instruction_pointer=ip
             )
-        except Exception as exc:
-            exc_type = type(exc).__name__
-            if exc_type == "SyscallBoundaryError" or hasattr(exc, "syscall_nr"):
-                syscall_nr = getattr(exc, "syscall_nr", 0)
-                ip = getattr(exc, "instruction_pointer", 0)
-                raise SyscallBoundaryError(
-                    str(exc), syscall_nr=syscall_nr, instruction_pointer=ip
-                ) from exc
-            elif exc_type == "StateDeltaComputationError":
-                raise StateDeltaComputationError(str(exc)) from exc
-            elif exc_type == "SchemaViolationError":
-                raise SchemaViolationError(
-                    str(exc),
-                    invalid_target=getattr(exc, "invalid_target", ""),
-                    violation_type=getattr(
-                        exc, "violation_type", "native_schema_boundary"
-                    ),
-                ) from exc
-            elif exc_type == "IsolationSetupError":
-                raise IsolationSetupError(str(exc)) from exc
-            raise
+        if exc_type == "StateDeltaComputationError":
+            return StateDeltaComputationError(str(exc))
+        if exc_type == "SchemaViolationError":
+            return SchemaViolationError(
+                str(exc),
+                invalid_target=getattr(exc, "invalid_target", ""),
+                violation_type=getattr(exc, "violation_type", "native_schema_boundary"),
+            )
+        if exc_type == "IsolationSetupError":
+            return IsolationSetupError(str(exc))
+        return exc
 
-        # 4. Credential masking sanitization
+    @staticmethod
+    def _raw_to_state_delta(
+        raw_delta: Dict[str, Any], environment: Environment
+    ) -> StateDelta:
         if environment.credential_masks:
             raw_delta = _sanitize_credentials(raw_delta, environment.credential_masks)
 
-        # 5. Transform raw FFI dictionary into type-safe StateDelta
         memory_mutations = []
         for pm in raw_delta.get("memory_mutations", []):
             page_deltas = [
@@ -621,6 +590,14 @@ class DryExecClient:
                     is_deferred_execution_hazard=fm.get(
                         "is_deferred_execution_hazard", False
                     ),
+                    original_size=fm.get("original_size"),
+                    mutated_size=fm.get("mutated_size"),
+                    captured_original_bytes=fm.get("captured_original_bytes"),
+                    captured_mutated_bytes=fm.get("captured_mutated_bytes"),
+                    capture_complete=fm.get("capture_complete"),
+                    truncated=fm.get("truncated", False),
+                    original_sha256=fm.get("original_sha256"),
+                    mutated_sha256=fm.get("mutated_sha256"),
                 )
             )
 
@@ -647,9 +624,65 @@ class DryExecClient:
             duration_nanos=raw_delta.get("duration_nanos", 0),
             stdout=bytes(raw_delta.get("stdout", b"")),
             stderr=bytes(raw_delta.get("stderr", b"")),
+            stdout_truncated=raw_delta.get("stdout_truncated", False),
+            stderr_truncated=raw_delta.get("stderr_truncated", False),
             exit_code=raw_delta.get("exit_code", 0),
             decision=parse_decision(raw_delta.get("decision")),
         )
+
+    async def _execute_internal(
+        self,
+        environment: Environment,
+        action: Action,
+        trigger_blocked_syscall: bool = False,
+        request_to_trigger: Optional[Tuple[str, str, str]] = None,
+        workspace_root: Optional[str] = None,
+    ) -> StateDelta:
+        # 1. Synchronous schema validation gatekeeping (pre-execution boundary)
+        self._assert_security_level(environment)
+        environment.validate_action(action)
+
+        if self._ffi is None:
+            raise IsolationSetupError(
+                "Rust FFI primitive _dry_exec_ffi is not loaded. "
+                "Ensure native extension is built ('maturin build' or 'pip install .')."
+            )
+
+        mock_endpoints_tuples = self._build_mock_endpoint_tuples(environment)
+        action_payload_json = action.model_dump_json()
+        tmpfs_path = (
+            environment.allowed_filesystem_roots[0]
+            if environment.allowed_filesystem_roots
+            else "/tmp/dry_exec_ephemeral"
+        )
+        decision_thresholds = (
+            environment.max_mutated_bytes,
+            environment.max_network_calls,
+            environment.max_risk_threshold,
+        )
+        command = self._extract_command(action)
+
+        try:
+            raw_delta: Dict[str, Any] = await _wait_for_completion(
+                asyncio.to_thread(
+                    self._ffi.execute_isolated_action,
+                    action_payload_json,
+                    environment.memory_limit_bytes,
+                    tmpfs_path,
+                    trigger_blocked_syscall,
+                    mock_endpoints_tuples,
+                    request_to_trigger,
+                    decision_thresholds,
+                    command,
+                    sorted(environment.allowed_mutation_targets),
+                    workspace_root,
+                    environment.minimum_security_level == SecurityLevel.USERNS_LANDLOCK,
+                )
+            )
+        except Exception as exc:
+            raise self._map_ffi_exception(exc) from exc
+
+        return self._raw_to_state_delta(raw_delta, environment)
 
     async def _clone_workspace(self, source: str, destination: str) -> None:
         clone_fn = getattr(self._ffi, "clone_directory", None) if self._ffi else None
@@ -680,13 +713,65 @@ class DryExecClient:
         trigger_blocked_syscall: bool = False,
         request_to_trigger: Optional[Tuple[str, str, str]] = None,
     ) -> Trial:
-        """Executes an action within an ephemeral trial boundary with atomic commit/rollback.
+        """Executes an action within an ephemeral trial boundary with journaled commit/rollback.
 
-        When workspace_dir is specified, a copy-on-write clone of the workspace is created in a
-        scratch directory. The action runs with the scratch clone as its working directory, while
-        a separate empty directory backs the ephemeral tmpfs. The target workspace remains
-        unmodified until `await trial.commit()` is explicitly called.
+        When the native `run_native_trial` primitive is present and the action executes a command
+        without synthetic probe flags, execution and commit/rollback share `dry-exec-core::trial`
+        directly with `libdryexec`.
         """
+        command = self._extract_command(action)
+        run_native_fn = (
+            getattr(self._ffi, "run_native_trial", None) if self._ffi else None
+        )
+        if (
+            command is not None
+            and not trigger_blocked_syscall
+            and request_to_trigger is None
+            and callable(run_native_fn)
+        ):
+            self._assert_security_level(environment)
+            environment.validate_action(action)
+            resolved_ws: Optional[str] = None
+            if workspace_dir is not None:
+                ws_path = Path(workspace_dir).resolve()
+                if not ws_path.is_dir():
+                    raise FileNotFoundError(
+                        f"workspace_dir does not exist or is not a directory: {ws_path}"
+                    )
+                resolved_ws = str(ws_path)
+            decision_thresholds = (
+                environment.max_mutated_bytes,
+                environment.max_network_calls,
+                environment.max_risk_threshold,
+            )
+            try:
+                raw_delta, native_trial = await _wait_for_completion(
+                    asyncio.to_thread(
+                        run_native_fn,
+                        action.model_dump_json(),
+                        environment.memory_limit_bytes,
+                        self._build_mock_endpoint_tuples(environment),
+                        decision_thresholds,
+                        command,
+                        sorted(environment.allowed_mutation_targets),
+                        resolved_ws,
+                        environment.minimum_security_level
+                        == SecurityLevel.USERNS_LANDLOCK,
+                    )
+                )
+            except Exception as exc:
+                raise self._map_ffi_exception(exc) from exc
+
+            delta = self._raw_to_state_delta(raw_delta, environment)
+            return Trial(
+                delta=delta,
+                environment=environment,
+                action=action,
+                scratch_dir=native_trial.scratch_dir,
+                workspace_dir=resolved_ws,
+                _native_trial=native_trial,
+            )
+
         trial_root = tempfile.mkdtemp(prefix="dry_exec_trial_")
         scratch_dir = os.path.join(trial_root, "workspace")
         ephemeral_dir = os.path.join(trial_root, "ephemeral")

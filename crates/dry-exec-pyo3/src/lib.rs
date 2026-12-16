@@ -26,116 +26,190 @@ use std::path::PathBuf;
 #[cfg(target_os = "linux")]
 use std::process::Command;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
-#[cfg(target_os = "macos")]
-fn resolve_macos_path_confidently(raw: &std::path::Path) -> Result<PathBuf, String> {
-    use std::path::Component;
 
-    let abs = if raw.is_absolute() {
-        raw.to_path_buf()
-    } else {
-        std::env::current_dir()
-            .map_err(|e| format!("Unable to resolve relative sandbox path {raw:?}: {e}"))?
-            .join(raw)
-    };
-
-    let mut normalized = PathBuf::new();
-    for comp in abs.components() {
-        match comp {
-            Component::Prefix(p) => normalized.push(p.as_os_str()),
-            Component::RootDir => normalized.push(std::path::MAIN_SEPARATOR_STR),
-            Component::CurDir => {}
-            Component::ParentDir => {
-                normalized.pop();
-            }
-            Component::Normal(seg) => normalized.push(seg),
+fn map_trial_error(py: Python<'_>, err: dry_exec_core::trial::TrialError) -> PyResult<PyErr> {
+    use dry_exec_core::trial::TrialError;
+    match err {
+        TrialError::InvalidArgument(msg) => Ok(SchemaViolationError::new_err(msg)),
+        TrialError::IsolationSetup(msg) => Ok(IsolationSetupError::new_err(msg)),
+        TrialError::SyscallViolation {
+            syscall_nr,
+            instruction_pointer,
+        } => {
+            let py_err = SyscallBoundaryError::new_err(format!(
+                "Boundary breach intercepted: code {syscall_nr} at instruction pointer {instruction_pointer:#x}"
+            ));
+            let value = py_err.value(py);
+            value.setattr("syscall_nr", syscall_nr)?;
+            value.setattr("instruction_pointer", instruction_pointer)?;
+            Ok(py_err)
+        }
+        TrialError::Timeout { timeout_ms } => Ok(IsolationSetupError::new_err(format!(
+            "Execution timed out after {timeout_ms}ms and process tree was terminated"
+        ))),
+        TrialError::DeltaComputation(msg) => Ok(StateDeltaComputationError::new_err(msg)),
+        TrialError::EscalationRequired(msg)
+        | TrialError::WorkspaceConflict(msg)
+        | TrialError::InvalidState(msg) => Ok(pyo3::exceptions::PyRuntimeError::new_err(msg)),
+        TrialError::CommitFailed { reason, .. } => {
+            Ok(pyo3::exceptions::PyRuntimeError::new_err(reason))
         }
     }
-
-    let mut pending = Vec::new();
-    let mut probe = normalized;
-    while !probe.exists() {
-        let Some(name) = probe.file_name().map(|n| n.to_os_string()) else {
-            return Err(format!(
-                "Sandbox path {raw:?} has no resolvable existing ancestor"
-            ));
-        };
-        pending.push(name);
-        if !probe.pop() {
-            return Err(format!(
-                "Sandbox path {raw:?} has no resolvable existing ancestor"
-            ));
-        }
-    }
-
-    let mut canonical = std::fs::canonicalize(&probe)
-        .map_err(|e| format!("Failed to canonicalize sandbox ancestor {probe:?}: {e}"))?;
-    for seg in pending.into_iter().rev() {
-        canonical.push(seg);
-    }
-    Ok(canonical)
 }
 
 #[cfg(target_os = "macos")]
-fn validate_macos_writable_root(
-    raw: &std::path::Path,
-    require_temp_subtree: bool,
-) -> Result<PathBuf, String> {
-    let resolved = resolve_macos_path_confidently(raw)?;
+fn detect_python_runtime_paths(
+    py: Python<'_>,
+    command: Option<&[String]>,
+) -> PyResult<(Vec<PathBuf>, Vec<PathBuf>)> {
+    let sys = py.import("sys")?;
+    let executable: String = sys.getattr("executable")?.extract()?;
+    let executable =
+        std::fs::canonicalize(&executable).unwrap_or_else(|_| PathBuf::from(executable));
+    let selected = command
+        .and_then(|argv| argv.first())
+        .and_then(|program| std::fs::canonicalize(program).ok());
+    if selected.as_ref() != Some(&executable) {
+        return Ok((Vec::new(), Vec::new()));
+    }
+    let mut roots = Vec::new();
+    for name in ["prefix", "base_prefix", "exec_prefix", "base_exec_prefix"] {
+        let path: String = sys.getattr(name)?.extract()?;
+        let path = std::fs::canonicalize(&path).unwrap_or_else(|_| PathBuf::from(path));
+        if !roots.contains(&path) {
+            roots.push(path);
+        }
+    }
+    if let Ok(base_exec) = sys.getattr("_base_executable") {
+        if let Ok(path) = base_exec.extract::<String>() {
+            let path = std::fs::canonicalize(&path).unwrap_or_else(|_| PathBuf::from(path));
+            if let Some(parent) = path.parent() {
+                if !roots.contains(&parent.to_path_buf()) {
+                    roots.push(parent.to_path_buf());
+                }
+            }
+        }
+    }
+    let mut exec_paths = vec![executable];
+    exec_paths.extend(roots.iter().cloned());
+    Ok((roots, exec_paths))
+}
 
-    for exact in ["/", "/Library", "/var", "/private/var"] {
-        if resolved == std::path::Path::new(exact) {
-            return Err(format!(
-                "Refusing broad macOS writable root {:?}: choose a dedicated workspace or temp subdirectory",
-                resolved
-            ));
+#[cfg(not(target_os = "macos"))]
+fn detect_python_runtime_paths(
+    _py: Python<'_>,
+    _command: Option<&[String]>,
+) -> PyResult<(Vec<PathBuf>, Vec<PathBuf>)> {
+    Ok((Vec::new(), Vec::new()))
+}
+
+/// Shared Rust-core workspace trial handle backing Python `Trial` commits and rollbacks.
+#[pyclass(name = "NativeTrial")]
+struct PyNativeTrial {
+    handle: Arc<dry_exec_core::trial::TrialHandle>,
+}
+
+#[pymethods]
+impl PyNativeTrial {
+    #[getter]
+    fn scratch_dir(&self) -> String {
+        self.handle.scratch_dir().to_string_lossy().into_owned()
+    }
+
+    #[getter]
+    fn state(&self) -> &'static str {
+        match self.handle.state() {
+            dry_exec_core::trial::TrialState::Running => "running",
+            dry_exec_core::trial::TrialState::PendingReview => "pending_review",
+            dry_exec_core::trial::TrialState::Committing => "committing",
+            dry_exec_core::trial::TrialState::Committed => "committed",
+            dry_exec_core::trial::TrialState::RolledBack => "rolled_back",
+            dry_exec_core::trial::TrialState::Failed => "failed",
+            dry_exec_core::trial::TrialState::RecoveryNeeded => "recovery_needed",
         }
     }
 
-    if let Some(home) = std::env::var_os("HOME").filter(|v| !v.is_empty()) {
-        let home_canonical = resolve_macos_path_confidently(std::path::Path::new(&home))
-            .unwrap_or_else(|_| PathBuf::from(home));
-        if resolved == home_canonical {
-            return Err(format!(
-                "Refusing HOME directory {:?} as writable Seatbelt root; use a subdirectory or temp root",
-                resolved
-            ));
+    #[pyo3(signature = (force=false))]
+    fn commit(&self, py: Python<'_>, force: bool) -> PyResult<()> {
+        let auth = if force {
+            dry_exec_core::trial::CommitAuthorization::ApproveEscalated
+        } else {
+            dry_exec_core::trial::CommitAuthorization::Normal
+        };
+        let handle = Arc::clone(&self.handle);
+        let res = py.allow_threads(move || handle.commit(auth));
+        match res {
+            Ok(()) => Ok(()),
+            Err(err) => Err(map_trial_error(py, err)?),
         }
     }
 
-    for tree in ["/System", "/usr", "/bin", "/sbin", "/etc", "/private/etc"] {
-        if resolved.starts_with(tree) {
-            return Err(format!(
-                "Refusing protected system path {:?} as writable Seatbelt root",
-                resolved
-            ));
+    fn rollback(&self, py: Python<'_>) -> PyResult<()> {
+        let handle = Arc::clone(&self.handle);
+        let res = py.allow_threads(move || handle.rollback());
+        match res {
+            Ok(()) => Ok(()),
+            Err(err) => Err(map_trial_error(py, err)?),
         }
     }
+}
 
-    if require_temp_subtree {
-        let mut temp_bases: Vec<PathBuf> = vec![
-            PathBuf::from("/tmp"),
-            PathBuf::from("/private/tmp"),
-            std::env::temp_dir(),
-        ]
-        .into_iter()
-        .filter_map(|p| std::fs::canonicalize(p).ok())
-        .collect();
-        temp_bases.sort();
-        temp_bases.dedup();
+/// Execute an isolated workspace trial using the shared `dry_exec_core::trial` engine.
+#[pyfunction]
+#[pyo3(signature = (action_json, memory_size, mock_endpoints=None, decision_thresholds=None, command=None, allowed_targets=None, workspace_dir=None, rootless=false))]
+#[allow(clippy::too_many_arguments)]
+fn run_native_trial(
+    py: Python<'_>,
+    action_json: String,
+    memory_size: usize,
+    mock_endpoints: Option<Vec<PyMockEndpoint>>,
+    decision_thresholds: Option<(usize, usize, f32)>,
+    command: Option<Vec<String>>,
+    allowed_targets: Option<Vec<String>>,
+    workspace_dir: Option<String>,
+    rootless: bool,
+) -> PyResult<(PyObject, PyNativeTrial)> {
+    validate_action_json(py, &action_json, allowed_targets.as_deref())?;
+    let argv = command.ok_or_else(|| {
+        SchemaViolationError::new_err("run_native_trial requires a non-empty command vector")
+    })?;
+    let (extra_read_paths, extra_exec_paths) =
+        detect_python_runtime_paths(py, Some(argv.as_slice()))?;
 
-        let in_temp_subtree = temp_bases
-            .iter()
-            .any(|base| resolved.starts_with(base) && resolved != *base);
-        if !in_temp_subtree {
-            return Err(format!(
-                "Refusing non-ephemeral macOS Seatbelt allowed_filesystem_roots path {:?}: must be a subdirectory inside /tmp or system temp dir",
-                resolved
-            ));
-        }
+    let mut cfg = dry_exec_core::trial::TrialConfig::new(workspace_dir.map(PathBuf::from), argv);
+    cfg.mock_endpoints = mock_endpoints.map(build_network_schema);
+    if let Some((max_bytes, max_net, threshold)) = decision_thresholds {
+        cfg.max_mutated_bytes = max_bytes;
+        cfg.max_network_calls = max_net;
+        cfg.auto_commit_threshold = threshold;
     }
+    cfg.rootless = rootless;
+    cfg.extra_read_paths = extra_read_paths;
+    cfg.extra_exec_paths = extra_exec_paths;
+    cfg.limits.tracked_memory_bytes = memory_size;
 
-    Ok(resolved)
+    let res = py.allow_threads(move || dry_exec_core::trial::run_workspace_trial(&cfg));
+    match res {
+        Ok(handle) => {
+            let dict = delta_to_pydict(py, handle.delta().clone(), decision_thresholds)?;
+            Ok((
+                dict,
+                PyNativeTrial {
+                    handle: Arc::new(handle),
+                },
+            ))
+        }
+        Err(err) => Err(map_trial_error(py, err)?),
+    }
+}
+
+/// Recover interrupted transaction journals inside `workspace_dir`.
+#[pyfunction]
+fn recover_workspace_journals(workspace_dir: &str) -> PyResult<usize> {
+    dry_exec_core::trial::recover_workspace_journals(std::path::Path::new(workspace_dir))
+        .map_err(pyo3::exceptions::PyRuntimeError::new_err)
 }
 
 /// Schema-driven mock endpoint parsed from 5-tuple or 7-tuple (with latency_ms, jitter_ms).
@@ -389,36 +463,11 @@ fn execute_isolated_action(
     // source and unrelated home directories remain outside the read allowance.
     #[cfg(target_os = "macos")]
     let python_runtime = {
-        let sys = py.import("sys")?;
-        let executable: String = sys.getattr("executable")?.extract()?;
-        let executable =
-            std::fs::canonicalize(&executable).unwrap_or_else(|_| PathBuf::from(executable));
-        let selected = command
-            .as_ref()
-            .and_then(|argv| argv.first())
-            .and_then(|program| std::fs::canonicalize(program).ok());
-        if selected.as_ref() == Some(&executable) {
-            let mut roots = Vec::new();
-            for name in ["prefix", "base_prefix", "exec_prefix", "base_exec_prefix"] {
-                let path: String = sys.getattr(name)?.extract()?;
-                let path = std::fs::canonicalize(&path).unwrap_or_else(|_| PathBuf::from(path));
-                if !roots.contains(&path) {
-                    roots.push(path);
-                }
-            }
-            if let Ok(base_exec) = sys.getattr("_base_executable") {
-                if let Ok(path) = base_exec.extract::<String>() {
-                    let path = std::fs::canonicalize(&path).unwrap_or_else(|_| PathBuf::from(path));
-                    if let Some(parent) = path.parent() {
-                        if !roots.contains(&parent.to_path_buf()) {
-                            roots.push(parent.to_path_buf());
-                        }
-                    }
-                }
-            }
-            Some((executable, roots))
-        } else {
+        let (roots, execs) = detect_python_runtime_paths(py, command.as_deref())?;
+        if execs.is_empty() {
             None
+        } else {
+            Some((roots, execs))
         }
     };
 
@@ -676,19 +725,22 @@ fn execute_isolated_action(
     #[cfg(target_os = "macos")]
     let result = py.allow_threads(|| {
         use dry_exec_core::isolation::{
-            execute_macos_command, execute_macos_isolated_process, SeatbeltConfig,
+            execute_macos_command, execute_macos_isolated_process, validate_macos_writable_root,
+            SeatbeltConfig,
         };
 
         let mut coordinator = DeltaCoordinator::new();
         let scratch_dir = if let Some(root) = workspace_root.as_ref() {
-            validate_macos_writable_root(std::path::Path::new(root), false)?
+            validate_macos_writable_root(std::path::Path::new(root), false)
+                .map_err(|e| e.to_string())?
         } else {
             let raw_tmp = if tmpfs_path.is_empty() {
                 "/private/tmp/dex_ephemeral"
             } else {
                 &tmpfs_path
             };
-            validate_macos_writable_root(std::path::Path::new(raw_tmp), true)?
+            validate_macos_writable_root(std::path::Path::new(raw_tmp), true)
+                .map_err(|e| e.to_string())?
         };
 
         std::fs::create_dir_all(&scratch_dir)
@@ -715,7 +767,8 @@ fn execute_isolated_action(
         let mut allowed_write_paths = vec![scratch_dir.clone()];
         if !tmpfs_path.is_empty() {
             let ephemeral_root =
-                validate_macos_writable_root(std::path::Path::new(&tmpfs_path), true)?;
+                validate_macos_writable_root(std::path::Path::new(&tmpfs_path), true)
+                    .map_err(|e| e.to_string())?;
             if ephemeral_root != scratch_dir {
                 allowed_write_paths.push(ephemeral_root);
             }
@@ -725,10 +778,9 @@ fn execute_isolated_action(
             loopback_proxy_port: proxy_port,
             ..SeatbeltConfig::default()
         };
-        if let Some((executable, roots)) = &python_runtime {
-            seatbelt_config.allowed_exec_paths.push(executable.clone());
-            seatbelt_config.allowed_exec_paths.extend(roots.iter().cloned());
+        if let Some((roots, execs)) = &python_runtime {
             seatbelt_config.allowed_read_paths.extend(roots.iter().cloned());
+            seatbelt_config.allowed_exec_paths.extend(execs.iter().cloned());
         }
 
         let proxy_url = proxy_port.map(|port| format!("http://127.0.0.1:{port}"));
@@ -852,6 +904,8 @@ fn delta_to_pydict(
     dict.set_item("duration_nanos", delta.duration_nanos)?;
     dict.set_item("stdout", PyBytes::new(py, &delta.stdout))?;
     dict.set_item("stderr", PyBytes::new(py, &delta.stderr))?;
+    dict.set_item("stdout_truncated", delta.stdout_truncated)?;
+    dict.set_item("stderr_truncated", delta.stderr_truncated)?;
     dict.set_item("exit_code", delta.exit_code)?;
 
     let mem_list = PyList::empty(py);
@@ -881,11 +935,29 @@ fn delta_to_pydict(
             dry_exec_core::delta::FsMutation::Modified {
                 path,
                 deltas,
-                capture: _,
+                capture,
             } => {
                 fs_dict.set_item("mutation_type", "modified")?;
                 fs_dict.set_item("path", path.to_string_lossy())?;
                 fs_dict.set_item("deltas", byte_deltas_to_pylist(py, deltas)?)?;
+                fs_dict.set_item("original_size", capture.original_size)?;
+                fs_dict.set_item("mutated_size", capture.mutated_size)?;
+                fs_dict.set_item("captured_original_bytes", capture.captured_original_bytes)?;
+                fs_dict.set_item("captured_mutated_bytes", capture.captured_mutated_bytes)?;
+                fs_dict.set_item("capture_complete", capture.capture_complete)?;
+                fs_dict.set_item("truncated", capture.truncated)?;
+                fs_dict.set_item(
+                    "original_sha256",
+                    capture
+                        .original_sha256
+                        .map(|d| dry_exec_core::delta::digest::hex_encode(&d)),
+                )?;
+                fs_dict.set_item(
+                    "mutated_sha256",
+                    capture
+                        .mutated_sha256
+                        .map(|d| dry_exec_core::delta::digest::hex_encode(&d)),
+                )?;
             }
             dry_exec_core::delta::FsMutation::Deleted { path } => {
                 fs_dict.set_item("mutation_type", "deleted")?;
@@ -968,7 +1040,10 @@ fn clone_directory(src: &str, dst: &str) -> PyResult<()> {
 
 #[pymodule]
 fn _dry_exec_ffi(py: Python<'_>, m: &Bound<'_, PyModule>) -> PyResult<()> {
+    m.add_class::<PyNativeTrial>()?;
     m.add_function(wrap_pyfunction!(execute_isolated_action, m)?)?;
+    m.add_function(wrap_pyfunction!(run_native_trial, m)?)?;
+    m.add_function(wrap_pyfunction!(recover_workspace_journals, m)?)?;
     m.add_function(wrap_pyfunction!(isolation_capabilities, m)?)?;
     m.add_function(wrap_pyfunction!(clone_directory, m)?)?;
     m.add("IsolationSetupError", py.get_type::<IsolationSetupError>())?;
