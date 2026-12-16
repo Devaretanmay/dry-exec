@@ -97,6 +97,17 @@ pub fn execute_macos_command(
             })
         })
         .collect::<Result<_, _>>()?;
+    let scratch_cstr =
+        std::ffi::CString::new(scratch_dir.to_string_lossy().as_bytes()).map_err(|e| {
+            IsolationError::ProcessFailure(format!("scratch path contains NUL byte: {e}"))
+        })?;
+    let proxy_cstr = proxy_url
+        .map(|url| {
+            std::ffi::CString::new(url).map_err(|e| {
+                IsolationError::ProcessFailure(format!("proxy URL contains NUL byte: {e}"))
+            })
+        })
+        .transpose()?;
     let mut argv_ptrs: Vec<*const libc::c_char> = argv.iter().map(|part| part.as_ptr()).collect();
     argv_ptrs.push(std::ptr::null());
 
@@ -144,38 +155,23 @@ pub fn execute_macos_command(
                 let _ = setup_writer.write_all(error.to_string().as_bytes());
                 libc::_exit(126);
             }
-            if libc::chdir(
-                std::ffi::CString::new(scratch_dir.to_string_lossy().as_bytes())
-                    .unwrap()
-                    .as_ptr(),
-            ) != 0
-            {
-                let _ = setup_writer.write_all(
-                    format!(
-                        "sandboxed chdir failed: {}",
-                        std::io::Error::last_os_error()
-                    )
-                    .as_bytes(),
-                );
+            if libc::chdir(scratch_cstr.as_ptr()) != 0 {
+                let _ = setup_writer.write_all(b"sandboxed chdir failed\n");
                 libc::_exit(126);
             }
             drop(setup_writer);
-            if let Some(proxy) = proxy_url {
-                let proxy = std::ffi::CString::new(proxy).unwrap();
+            if let Some(proxy) = &proxy_cstr {
                 for key in [
-                    "HTTP_PROXY",
-                    "HTTPS_PROXY",
-                    "ALL_PROXY",
-                    "http_proxy",
-                    "https_proxy",
-                    "all_proxy",
+                    c"HTTP_PROXY",
+                    c"HTTPS_PROXY",
+                    c"ALL_PROXY",
+                    c"http_proxy",
+                    c"https_proxy",
+                    c"all_proxy",
                 ] {
-                    let key = std::ffi::CString::new(key).unwrap();
                     libc::setenv(key.as_ptr(), proxy.as_ptr(), 1);
                 }
-                let key = std::ffi::CString::new("NO_PROXY").unwrap();
-                let empty = std::ffi::CString::new("").unwrap();
-                libc::setenv(key.as_ptr(), empty.as_ptr(), 1);
+                libc::setenv(c"NO_PROXY".as_ptr(), c"".as_ptr(), 1);
             }
             libc::execvp(argv[0].as_ptr(), argv_ptrs.as_ptr());
             libc::perror(c"execvp failed".as_ptr());

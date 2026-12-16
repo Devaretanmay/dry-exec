@@ -40,21 +40,22 @@ pub fn scan_dirty_pages(
     let mut mutations = Vec::new();
     let mut child_page_buf = [0u8; PAGE_SIZE];
     let local_pid = std::process::id() as i32 == pid;
-    let soft_dirty_available = descriptors
-        .chunks(PAGEMAP_ENTRY_SIZE)
-        .filter(|bytes| bytes.len() == PAGEMAP_ENTRY_SIZE)
-        .any(|bytes| {
-            let entry = u64::from_le_bytes(bytes.try_into().unwrap());
-            entry & PAGE_SOFT_DIRTY_BIT != 0
-        });
+    let soft_dirty_available = descriptors.chunks_exact(PAGEMAP_ENTRY_SIZE).any(|bytes| {
+        let Ok(arr) = <[u8; PAGEMAP_ENTRY_SIZE]>::try_from(bytes) else {
+            return false;
+        };
+        let entry = u64::from_le_bytes(arr);
+        entry & PAGE_SOFT_DIRTY_BIT != 0
+    });
 
     for page_idx in 0..num_pages {
         let entry_offset = page_idx * PAGEMAP_ENTRY_SIZE;
-        let entry = u64::from_le_bytes(
-            descriptors[entry_offset..entry_offset + 8]
-                .try_into()
-                .unwrap(),
-        );
+        let Ok(arr) = <[u8; PAGEMAP_ENTRY_SIZE]>::try_from(
+            &descriptors[entry_offset..entry_offset + PAGEMAP_ENTRY_SIZE],
+        ) else {
+            continue;
+        };
+        let entry = u64::from_le_bytes(arr);
 
         // Explicitly check Bit 63 (PAGE_PRESENT) before Bit 55 (PAGE_SOFT_DIRTY)
         let is_present = (entry & PAGE_PRESENT_BIT) != 0;

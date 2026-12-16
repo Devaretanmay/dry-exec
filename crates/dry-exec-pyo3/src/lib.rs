@@ -1,5 +1,7 @@
 //! PyO3 FFI bridge for dry-exec / dex ephemeral execution boundary.
 
+#![cfg_attr(not(test), deny(clippy::unwrap_used))]
+
 #[cfg(all(not(target_os = "linux"), not(target_os = "macos")))]
 compile_error!(
     "dry-exec requires Linux kernel primitives (namespaces, seccomp-bpf, soft-dirty pagemap) or macOS kernel primitives (Seatbelt, APFS clonefile)."
@@ -261,7 +263,6 @@ fn execute_isolated_action(
     workspace_root: Option<String>,
     rootless: bool,
 ) -> PyResult<PyObject> {
-    use dry_exec_core::decision::{evaluate, DeltaSummary, Environment};
     #[cfg(target_os = "linux")]
     use dry_exec_core::delta::AnonymousMemoryRegion;
     use dry_exec_core::delta::DeltaCoordinator;
@@ -629,7 +630,7 @@ fn execute_isolated_action(
             execute_macos_isolated_process(&scratch_dir, &seatbelt_config, || {
             if trigger_blocked_syscall {
                 // Attempt unauthorized write outside ephemeral sandbox to verify Seatbelt EPERM denial
-                let path = std::ffi::CString::new("/etc/dex_blocked_write.tmp").unwrap();
+                let path = c"/etc/dex_blocked_write.tmp";
                 let res = unsafe {
                     libc::open(path.as_ptr(), libc::O_CREAT | libc::O_WRONLY, 0o644)
                 };
@@ -685,136 +686,142 @@ fn execute_isolated_action(
     });
 
     match result {
-        Ok(delta) => {
-            // System-One decision layer: the receipt is computed from the scalar summary of the
-            // state delta and the calibrated thresholds, in this single FFI crossing.
-            let decision_environment = decision_thresholds
-                .map(
-                    |(max_mutated_bytes, max_network_calls, max_risk_threshold)| Environment {
-                        max_mutated_bytes,
-                        max_network_calls,
-                        max_risk_threshold,
-                    },
-                )
-                .unwrap_or_default();
-            let receipt = evaluate(&DeltaSummary::from(&delta), &decision_environment);
+        Ok(delta) => delta_to_pydict(py, delta, decision_thresholds),
+        Err(err_msg) => Err(map_boundary_error(py, err_msg)?),
+    }
+}
 
-            let dict = PyDict::new(py);
-            dict.set_item("total_bytes_mutated", delta.total_bytes_mutated)?;
-            dict.set_item("schema_breaches", delta.schema_breaches)?;
-            let hazard_count = delta
-                .fs_mutations
-                .iter()
-                .filter(|m| m.is_deferred_execution_hazard())
-                .count();
-            dict.set_item("deferred_execution_hazards", hazard_count)?;
-            dict.set_item("duration_nanos", delta.duration_nanos)?;
-            dict.set_item("stdout", PyBytes::new(py, &delta.stdout))?;
-            dict.set_item("stderr", PyBytes::new(py, &delta.stderr))?;
-            dict.set_item("exit_code", delta.exit_code)?;
+fn byte_deltas_to_pylist(
+    py: Python<'_>,
+    deltas: Vec<dry_exec_core::delta::ByteDelta>,
+) -> PyResult<Bound<'_, PyList>> {
+    let deltas_list = PyList::empty(py);
+    for d in deltas {
+        let d_dict = PyDict::new(py);
+        d_dict.set_item("offset", d.offset)?;
+        d_dict.set_item("original", PyBytes::new(py, &d.original))?;
+        d_dict.set_item("mutated", PyBytes::new(py, &d.mutated))?;
+        deltas_list.append(d_dict)?;
+    }
+    Ok(deltas_list)
+}
 
-            let mem_list = PyList::empty(py);
-            for page in delta.memory_mutations {
-                let page_dict = PyDict::new(py);
-                page_dict.set_item("page_index", page.page_index)?;
-                page_dict.set_item("page_address", page.page_address)?;
+fn delta_to_pydict(
+    py: Python<'_>,
+    delta: dry_exec_core::delta::StateDelta,
+    decision_thresholds: Option<(usize, usize, f32)>,
+) -> PyResult<PyObject> {
+    use dry_exec_core::decision::{evaluate, DeltaSummary, Environment};
 
-                let deltas_list = PyList::empty(py);
-                for d in page.deltas {
-                    let d_dict = PyDict::new(py);
-                    d_dict.set_item("offset", d.offset)?;
-                    d_dict.set_item("original", PyBytes::new(py, &d.original))?;
-                    d_dict.set_item("mutated", PyBytes::new(py, &d.mutated))?;
-                    deltas_list.append(d_dict)?;
-                }
-                page_dict.set_item("deltas", deltas_list)?;
-                mem_list.append(page_dict)?;
+    // System-One decision layer: the receipt is computed from the scalar summary of the
+    // state delta and the calibrated thresholds, in this single FFI crossing.
+    let decision_environment = decision_thresholds
+        .map(
+            |(max_mutated_bytes, max_network_calls, max_risk_threshold)| Environment {
+                max_mutated_bytes,
+                max_network_calls,
+                max_risk_threshold,
+            },
+        )
+        .unwrap_or_default();
+    let receipt = evaluate(&DeltaSummary::from(&delta), &decision_environment);
+
+    let dict = PyDict::new(py);
+    dict.set_item("total_bytes_mutated", delta.total_bytes_mutated)?;
+    dict.set_item("schema_breaches", delta.schema_breaches)?;
+    let hazard_count = delta
+        .fs_mutations
+        .iter()
+        .filter(|m| m.is_deferred_execution_hazard())
+        .count();
+    dict.set_item("deferred_execution_hazards", hazard_count)?;
+    dict.set_item("duration_nanos", delta.duration_nanos)?;
+    dict.set_item("stdout", PyBytes::new(py, &delta.stdout))?;
+    dict.set_item("stderr", PyBytes::new(py, &delta.stderr))?;
+    dict.set_item("exit_code", delta.exit_code)?;
+
+    let mem_list = PyList::empty(py);
+    for page in delta.memory_mutations {
+        let page_dict = PyDict::new(py);
+        page_dict.set_item("page_index", page.page_index)?;
+        page_dict.set_item("page_address", page.page_address)?;
+        page_dict.set_item("deltas", byte_deltas_to_pylist(py, page.deltas)?)?;
+        mem_list.append(page_dict)?;
+    }
+    dict.set_item("memory_mutations", mem_list)?;
+
+    let fs_list = PyList::empty(py);
+    for fs_mut in delta.fs_mutations {
+        let fs_dict = PyDict::new(py);
+        fs_dict.set_item(
+            "is_deferred_execution_hazard",
+            fs_mut.is_deferred_execution_hazard(),
+        )?;
+        match fs_mut {
+            dry_exec_core::delta::FsMutation::Created { path, mode, size } => {
+                fs_dict.set_item("mutation_type", "created")?;
+                fs_dict.set_item("path", path.to_string_lossy())?;
+                fs_dict.set_item("mode", mode)?;
+                fs_dict.set_item("size", size)?;
             }
-            dict.set_item("memory_mutations", mem_list)?;
-
-            let fs_list = PyList::empty(py);
-            for fs_mut in delta.fs_mutations {
-                let fs_dict = PyDict::new(py);
-                fs_dict.set_item(
-                    "is_deferred_execution_hazard",
-                    fs_mut.is_deferred_execution_hazard(),
-                )?;
-                match fs_mut {
-                    dry_exec_core::delta::FsMutation::Created { path, mode, size } => {
-                        fs_dict.set_item("mutation_type", "created")?;
-                        fs_dict.set_item("path", path.to_string_lossy())?;
-                        fs_dict.set_item("mode", mode)?;
-                        fs_dict.set_item("size", size)?;
-                    }
-                    dry_exec_core::delta::FsMutation::Modified { path, deltas } => {
-                        fs_dict.set_item("mutation_type", "modified")?;
-                        fs_dict.set_item("path", path.to_string_lossy())?;
-                        let deltas_list = PyList::empty(py);
-                        for byte_delta in deltas {
-                            let delta_dict = PyDict::new(py);
-                            delta_dict.set_item("offset", byte_delta.offset)?;
-                            delta_dict
-                                .set_item("original", PyBytes::new(py, &byte_delta.original))?;
-                            delta_dict
-                                .set_item("mutated", PyBytes::new(py, &byte_delta.mutated))?;
-                            deltas_list.append(delta_dict)?;
-                        }
-                        fs_dict.set_item("deltas", deltas_list)?;
-                    }
-                    dry_exec_core::delta::FsMutation::Deleted { path } => {
-                        fs_dict.set_item("mutation_type", "deleted")?;
-                        fs_dict.set_item("path", path.to_string_lossy())?;
-                    }
-                }
-                fs_list.append(fs_dict)?;
+            dry_exec_core::delta::FsMutation::Modified { path, deltas } => {
+                fs_dict.set_item("mutation_type", "modified")?;
+                fs_dict.set_item("path", path.to_string_lossy())?;
+                fs_dict.set_item("deltas", byte_deltas_to_pylist(py, deltas)?)?;
             }
-            dict.set_item("fs_mutations", fs_list)?;
-
-            let net_list = PyList::empty(py);
-            for net_mut in delta.network_mutations {
-                let net_dict = PyDict::new(py);
-                net_dict.set_item("method", net_mut.method)?;
-                net_dict.set_item("url", net_mut.url)?;
-                let h_dict = PyDict::new(py);
-                for (k, v) in net_mut.headers {
-                    h_dict.set_item(k, v)?;
-                }
-                net_dict.set_item("headers", h_dict)?;
-                net_dict.set_item("request_body", PyBytes::new(py, &net_mut.request_body))?;
-                net_dict.set_item("response_status", net_mut.response_status)?;
-                net_dict.set_item("response_body", PyBytes::new(py, &net_mut.response_body))?;
-                net_list.append(net_dict)?;
-            }
-            dict.set_item("network_mutations", net_list)?;
-
-            let decision_dict = PyDict::new(py);
-            decision_dict.set_item("choice", receipt.choice.as_str())?;
-            decision_dict.set_item("risk_score", receipt.risk_score.value())?;
-            decision_dict.set_item("noul_trigger", receipt.noul_trigger.as_str())?;
-            decision_dict.set_item("reason", receipt.reason)?;
-            dict.set_item("decision", decision_dict)?;
-
-            Ok(dict.into())
-        }
-        Err(err_msg) => {
-            if err_msg.starts_with("SYSCALL_VIOLATION:") {
-                let parts: Vec<&str> = err_msg.split(':').collect();
-                let syscall_nr: u32 = parts.get(1).and_then(|s| s.parse().ok()).unwrap_or(0);
-                let ip: u64 = parts.get(2).and_then(|s| s.parse().ok()).unwrap_or(0);
-
-                let py_err = SyscallBoundaryError::new_err(format!(
-                    "Boundary breach intercepted: code {syscall_nr} at instruction pointer {ip:#x}"
-                ));
-                let value = py_err.value(py);
-                value.setattr("syscall_nr", syscall_nr)?;
-                value.setattr("instruction_pointer", ip)?;
-                Err(py_err)
-            } else if err_msg.contains("Delta computation") {
-                Err(StateDeltaComputationError::new_err(err_msg))
-            } else {
-                Err(IsolationSetupError::new_err(err_msg))
+            dry_exec_core::delta::FsMutation::Deleted { path } => {
+                fs_dict.set_item("mutation_type", "deleted")?;
+                fs_dict.set_item("path", path.to_string_lossy())?;
             }
         }
+        fs_list.append(fs_dict)?;
+    }
+    dict.set_item("fs_mutations", fs_list)?;
+
+    let net_list = PyList::empty(py);
+    for net_mut in delta.network_mutations {
+        let net_dict = PyDict::new(py);
+        net_dict.set_item("method", net_mut.method)?;
+        net_dict.set_item("url", net_mut.url)?;
+        let h_dict = PyDict::new(py);
+        for (k, v) in net_mut.headers {
+            h_dict.set_item(k, v)?;
+        }
+        net_dict.set_item("headers", h_dict)?;
+        net_dict.set_item("request_body", PyBytes::new(py, &net_mut.request_body))?;
+        net_dict.set_item("response_status", net_mut.response_status)?;
+        net_dict.set_item("response_body", PyBytes::new(py, &net_mut.response_body))?;
+        net_list.append(net_dict)?;
+    }
+    dict.set_item("network_mutations", net_list)?;
+
+    let decision_dict = PyDict::new(py);
+    decision_dict.set_item("choice", receipt.choice.as_str())?;
+    decision_dict.set_item("risk_score", receipt.risk_score.value())?;
+    decision_dict.set_item("noul_trigger", receipt.noul_trigger.as_str())?;
+    decision_dict.set_item("reason", receipt.reason)?;
+    dict.set_item("decision", decision_dict)?;
+
+    Ok(dict.into())
+}
+
+fn map_boundary_error(py: Python<'_>, err_msg: String) -> PyResult<PyErr> {
+    if err_msg.starts_with("SYSCALL_VIOLATION:") {
+        let parts: Vec<&str> = err_msg.split(':').collect();
+        let syscall_nr: u32 = parts.get(1).and_then(|s| s.parse().ok()).unwrap_or(0);
+        let ip: u64 = parts.get(2).and_then(|s| s.parse().ok()).unwrap_or(0);
+
+        let py_err = SyscallBoundaryError::new_err(format!(
+            "Boundary breach intercepted: code {syscall_nr} at instruction pointer {ip:#x}"
+        ));
+        let value = py_err.value(py);
+        value.setattr("syscall_nr", syscall_nr)?;
+        value.setattr("instruction_pointer", ip)?;
+        Ok(py_err)
+    } else if err_msg.contains("Delta computation") {
+        Ok(StateDeltaComputationError::new_err(err_msg))
+    } else {
+        Ok(IsolationSetupError::new_err(err_msg))
     }
 }
 
@@ -836,8 +843,8 @@ fn isolation_capabilities() -> (bool, bool) {
 
 /// Clone a directory tree using the platform's copy-on-write primitive.
 #[pyfunction]
-fn clone_directory(src: String, dst: String) -> PyResult<()> {
-    dry_exec_core::delta::clone_directory(std::path::Path::new(&src), std::path::Path::new(&dst))
+fn clone_directory(src: &str, dst: &str) -> PyResult<()> {
+    dry_exec_core::delta::clone_directory(std::path::Path::new(src), std::path::Path::new(dst))
         .map_err(|e| IsolationSetupError::new_err(format!("Workspace clone error: {e}")))
 }
 

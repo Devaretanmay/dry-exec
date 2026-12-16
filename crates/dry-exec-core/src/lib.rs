@@ -1,5 +1,7 @@
 //! dry-exec: Ephemeral execution boundary primitive and deterministic state delta engine.
 
+#![cfg_attr(not(test), deny(clippy::unwrap_used))]
+
 #[cfg(all(not(target_os = "linux"), not(target_os = "macos")))]
 compile_error!(
     "dry-exec requires Linux kernel primitives (namespaces, seccomp-bpf, soft-dirty pagemap) or macOS kernel primitives (Seatbelt, APFS clonefile)."

@@ -179,7 +179,7 @@ impl TransparentProxy {
                             handle_connection(stream, &schema, &intercepted, &breaches);
                             active.fetch_sub(1, Ordering::AcqRel);
                         });
-                        let mut guard = workers_clone.lock().unwrap();
+                        let mut guard = workers_clone.lock().unwrap_or_else(|e| e.into_inner());
                         guard.retain(|worker| !worker.is_finished());
                         guard.push(handle);
                     }
@@ -216,7 +216,7 @@ impl TransparentProxy {
 
     /// Drain all recorded network mutations intercepted during execution.
     pub fn drain_intercepted(&self) -> Vec<InterceptedRequest> {
-        let mut guard = self.intercepted.lock().unwrap();
+        let mut guard = self.intercepted.lock().unwrap_or_else(|e| e.into_inner());
         std::mem::take(&mut *guard)
     }
 
@@ -237,7 +237,12 @@ impl Drop for TransparentProxy {
         if let Some(handle) = self.server_thread.take() {
             let _ = handle.join();
         }
-        for worker in self.workers.lock().unwrap().drain(..) {
+        for worker in self
+            .workers
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .drain(..)
+        {
             let _ = worker.join();
         }
     }
@@ -274,27 +279,7 @@ fn request_is_complete(buf: &[u8]) -> bool {
     }
 }
 
-/// Read a single intercepted request, tolerating TCP segmentation and honoring the read timeout.
-fn read_request(stream: &mut TcpStream) -> Option<Vec<u8>> {
-    let mut buf = vec![0u8; REQUEST_BUFFER_BYTES];
-    let mut filled = 0usize;
-
-    loop {
-        match stream.read(&mut buf[filled..]) {
-            Ok(0) => break,
-            Ok(n) => {
-                filled += n;
-                if request_is_complete(&buf[..filled]) || filled == buf.len() {
-                    break;
-                }
-            }
-            Err(_) => break,
-        }
-    }
-
-    (filled > 0).then(|| buf[..filled].to_vec())
-}
-
+/// Read a single intercepted request, tolerating TCP segmentation and honoring stream timeouts.
 fn read_request_from<R: Read>(reader: &mut R) -> Option<Vec<u8>> {
     let mut buf = vec![0u8; REQUEST_BUFFER_BYTES];
     let mut filled = 0usize;
@@ -311,6 +296,85 @@ fn read_request_from<R: Read>(reader: &mut R) -> Option<Vec<u8>> {
         }
     }
     (filled > 0).then(|| buf[..filled].to_vec())
+}
+
+struct ParsedHttpRequest {
+    method: String,
+    target: String,
+    headers: HashMap<String, String>,
+    body: Vec<u8>,
+}
+
+fn parse_http_request(raw_request: &[u8]) -> Option<ParsedHttpRequest> {
+    let request_text = String::from_utf8_lossy(raw_request);
+    let mut lines = request_text.lines();
+    let parts: Vec<&str> = lines.next()?.split_whitespace().collect();
+    if parts.len() < 2 {
+        return None;
+    }
+    let method = parts[0].to_uppercase();
+    let target = parts[1].to_string();
+
+    let mut headers = HashMap::new();
+    for line in lines {
+        if line.is_empty() {
+            break;
+        }
+        if let Some((key, value)) = line.split_once(':') {
+            headers.insert(key.trim().to_string(), value.trim().to_string());
+        }
+    }
+    let body_offset = find_head_end(raw_request)
+        .map(|idx| idx + 4)
+        .unwrap_or(raw_request.len());
+    let body = raw_request[body_offset..].to_vec();
+
+    Some(ParsedHttpRequest {
+        method,
+        target,
+        headers,
+        body,
+    })
+}
+
+fn push_intercepted(intercepted: &Arc<Mutex<Vec<InterceptedRequest>>>, record: InterceptedRequest) {
+    intercepted
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .push(record);
+}
+
+fn serve_schema_response<W: Write>(
+    writer: &mut W,
+    schema: &NetworkMockSchema,
+    intercepted: &Arc<Mutex<Vec<InterceptedRequest>>>,
+    schema_breaches: &Arc<AtomicUsize>,
+    request: ParsedHttpRequest,
+) {
+    let (status_code, response_headers, response_body, delay) =
+        resolve_mock_response(schema, &request.method, &request.target, schema_breaches);
+
+    // Record before writing so a client that drains immediately after observing the response
+    // cannot race the ledger update.
+    push_intercepted(
+        intercepted,
+        InterceptedRequest {
+            method: request.method,
+            url: request.target,
+            headers: request.headers,
+            request_body: request.body,
+            response_status: status_code,
+            response_body: response_body.clone(),
+        },
+    );
+    if !delay.is_zero() {
+        thread::sleep(delay);
+    }
+    let _ = writer.write_all(&mock_response_bytes(
+        status_code,
+        &response_headers,
+        &response_body,
+    ));
 }
 
 static JITTER_COUNTER: AtomicU64 = AtomicU64::new(1);
@@ -431,54 +495,14 @@ fn handle_tls_connection(
         Some(request) => request,
         None => return,
     };
-    let request_text = String::from_utf8_lossy(&raw_request);
-    let mut lines = request_text.lines();
-    let parts: Vec<&str> = lines
-        .next()
-        .unwrap_or_default()
-        .split_whitespace()
-        .collect();
-    if parts.len() < 2 {
-        return;
-    }
-    let method = parts[0].to_uppercase();
-    let path = parts[1];
-    let url = if path.starts_with("https://") {
-        path.to_string()
-    } else {
-        format!("https://{host}{path}")
+    let mut parsed = match parse_http_request(&raw_request) {
+        Some(parsed) => parsed,
+        None => return,
     };
-    let mut headers = HashMap::new();
-    for line in lines.by_ref() {
-        if line.is_empty() {
-            break;
-        }
-        if let Some((key, value)) = line.split_once(':') {
-            headers.insert(key.trim().to_string(), value.trim().to_string());
-        }
+    if !parsed.target.starts_with("https://") {
+        parsed.target = format!("https://{host}{}", parsed.target);
     }
-    let body_offset = find_head_end(&raw_request)
-        .map(|idx| idx + 4)
-        .unwrap_or(raw_request.len());
-    let request_body = raw_request[body_offset..].to_vec();
-    let (status_code, response_headers, response_body, delay) =
-        resolve_mock_response(schema, &method, &url, schema_breaches);
-    intercepted.lock().unwrap().push(InterceptedRequest {
-        method,
-        url,
-        headers,
-        request_body,
-        response_status: status_code,
-        response_body: response_body.clone(),
-    });
-    if !delay.is_zero() {
-        thread::sleep(delay);
-    }
-    let _ = tls.write_all(&mock_response_bytes(
-        status_code,
-        &response_headers,
-        &response_body,
-    ));
+    serve_schema_response(&mut tls, schema, intercepted, schema_breaches, parsed);
 }
 
 /// Parse HTTP request, enforce schema boundaries, and return deterministic response.
@@ -493,59 +517,41 @@ fn handle_connection(
     let _ = stream.set_read_timeout(timeout);
     let _ = stream.set_write_timeout(timeout);
 
-    let raw_request = match read_request(&mut stream) {
+    let raw_request = match read_request_from(&mut stream) {
         Some(request) => request,
         None => return,
     };
-    let n = raw_request.len();
-    let request_str = String::from_utf8_lossy(&raw_request);
-    let mut lines = request_str.lines();
-
-    let request_line = match lines.next() {
-        Some(l) => l,
+    let parsed = match parse_http_request(&raw_request) {
+        Some(parsed) => parsed,
         None => return,
     };
 
-    let parts: Vec<&str> = request_line.split_whitespace().collect();
-    if parts.len() < 2 {
-        return;
-    }
-
-    let method = parts[0].to_uppercase();
-    let url = parts[1].to_string();
-
-    if method == "CONNECT" {
-        let host = normalize_host(&url);
+    if parsed.method == "CONNECT" {
+        let host = normalize_host(&parsed.target);
         if !schema.allows_host(&host) {
             schema_breaches.fetch_add(1, Ordering::Relaxed);
-            intercepted.lock().unwrap().push(InterceptedRequest {
-                method,
-                url,
-                headers: HashMap::new(),
-                request_body: Vec::new(),
-                response_status: 403,
-                response_body: Vec::new(),
-            });
+            push_intercepted(
+                intercepted,
+                InterceptedRequest {
+                    method: parsed.method,
+                    url: parsed.target,
+                    headers: HashMap::new(),
+                    request_body: Vec::new(),
+                    response_status: 403,
+                    response_body: Vec::new(),
+                },
+            );
             let _ = stream.write_all(b"HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\n\r\n");
             return;
         }
         let _ = stream.write_all(b"HTTP/1.1 200 Connection Established\r\n\r\n");
-        handle_tls_connection(stream, &url, schema, intercepted, schema_breaches);
+        handle_tls_connection(stream, &parsed.target, schema, intercepted, schema_breaches);
         return;
     }
 
-    let mut headers = HashMap::new();
-    for line in lines.by_ref() {
-        if line.is_empty() {
-            break;
-        }
-        if let Some((k, v)) = line.split_once(':') {
-            headers.insert(k.trim().to_string(), v.trim().to_string());
-        }
-    }
-
     if !schema.allowed_hosts.is_empty() {
-        if let Some((_, host)) = headers
+        if let Some((_, host)) = parsed
+            .headers
             .iter()
             .find(|(name, _)| name.eq_ignore_ascii_case("host"))
         {
@@ -554,50 +560,24 @@ fn handle_connection(
                 let mut h = HashMap::new();
                 h.insert("Content-Type".to_string(), "application/json".to_string());
                 let body = b"{\"error\":\"Schema boundary breach: host not allowed\"}".to_vec();
-                intercepted.lock().unwrap().push(InterceptedRequest {
-                    method,
-                    url,
-                    headers,
-                    request_body: Vec::new(),
-                    response_status: 403,
-                    response_body: body.clone(),
-                });
+                push_intercepted(
+                    intercepted,
+                    InterceptedRequest {
+                        method: parsed.method,
+                        url: parsed.target,
+                        headers: parsed.headers,
+                        request_body: Vec::new(),
+                        response_status: 403,
+                        response_body: body.clone(),
+                    },
+                );
                 let _ = stream.write_all(&mock_response_bytes(403, &h, &body));
                 return;
             }
         }
     }
 
-    // Extract request body if present
-    let body_offset = find_head_end(&raw_request).map(|idx| idx + 4).unwrap_or(n);
-    let request_body = if body_offset < n {
-        raw_request[body_offset..n].to_vec()
-    } else {
-        Vec::new()
-    };
-
-    // Evaluate against schema-driven routes
-    let (status_code, response_headers, response_body, delay) =
-        resolve_mock_response(schema, &method, &url, schema_breaches);
-
-    // Record before writing so a client that drains immediately after observing the response
-    // cannot race the ledger update.
-    intercepted.lock().unwrap().push(InterceptedRequest {
-        method,
-        url,
-        headers,
-        request_body,
-        response_status: status_code,
-        response_body: response_body.clone(),
-    });
-    if !delay.is_zero() {
-        thread::sleep(delay);
-    }
-    let _ = stream.write_all(&mock_response_bytes(
-        status_code,
-        &response_headers,
-        &response_body,
-    ));
+    serve_schema_response(&mut stream, schema, intercepted, schema_breaches, parsed);
 }
 
 #[cfg(test)]
