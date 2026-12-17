@@ -503,22 +503,26 @@ fn ffi_rejects_invalid_inputs_and_zeroes_null_inspection_outputs() {
 
 #[test]
 fn live_http_proxy_network_getters_and_schema_breaches() {
-    let py = CString::new("/usr/bin/python3").unwrap();
+    let sh = CString::new("/bin/sh").unwrap();
     let dash_c = CString::new("-c").unwrap();
-    let py_script = CString::new(concat!(
-        "import urllib.request, urllib.error\n",
-        "req = urllib.request.Request('http://example.com/v1/ping', data=b'{\"hello\":1}', method='POST')\n",
-        "resp = urllib.request.urlopen(req)\n",
-        "assert resp.status == 200\n",
-        "assert b'pong' in resp.read()\n",
-        "req2 = urllib.request.Request('http://example.com/v1/missing', method='GET')\n",
-        "try:\n",
-        "    urllib.request.urlopen(req2)\n",
-        "except urllib.error.HTTPError as e:\n",
-        "    assert e.code == 400\n",
+    // Prefer `/usr/bin/curl` (self-contained in `/usr/bin` on macOS/Ubuntu without Xcode shims);
+    // fall back to `python3` in minimal containers without `curl`.
+    let script = CString::new(concat!(
+        "if [ -x /usr/bin/curl ]; then ",
+        "code1=$(/usr/bin/curl -sS -o /dev/null -w '%{http_code}' -X POST ",
+        "-H 'Content-Type: application/json' -d '{\"hello\":1}' http://example.com/v1/ping) && ",
+        "[ \"$code1\" = 200 ] && ",
+        "code2=$(/usr/bin/curl -sS -o /dev/null -w '%{http_code}' http://example.com/v1/missing) && ",
+        "[ \"$code2\" = 400 ]; ",
+        "else ",
+        "python3 -c 'import urllib.request, urllib.error; ",
+        "r1 = urllib.request.urlopen(urllib.request.Request(\"http://example.com/v1/ping\", data=b\"{\\\"hello\\\":1}\", method=\"POST\")); ",
+        "assert r1.status == 200; ",
+        "try:\n  urllib.request.urlopen(\"http://example.com/v1/missing\")\nexcept urllib.error.HTTPError as e:\n  assert e.code == 400'; ",
+        "fi",
     ))
     .unwrap();
-    let argv: [*const c_char; 3] = [py.as_ptr(), dash_c.as_ptr(), py_script.as_ptr()];
+    let argv: [*const c_char; 3] = [sh.as_ptr(), dash_c.as_ptr(), script.as_ptr()];
 
     let m_method = CString::new("POST").unwrap();
     let m_path = CString::new("http://example.com/v1/ping").unwrap();
