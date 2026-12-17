@@ -120,7 +120,8 @@ static void test_workspace_commit_and_rollback(void) {
     CHECK(trial != NULL);
     CHECK(dryexec_trial_state(trial) == DRYEXEC_TRIAL_STATE_PENDING_REVIEW);
     CHECK(dryexec_trial_exit_code(trial) == 0);
-    CHECK(dryexec_trial_duration_nanos(trial) >= 0);
+    CHECK(dryexec_trial_duration_nanos(NULL) == 0);
+    CHECK(dryexec_trial_duration_nanos(trial) > 0);
     CHECK(dryexec_trial_schema_breaches(trial) == 0);
     CHECK(dryexec_trial_network_count(trial) == 0);
 
