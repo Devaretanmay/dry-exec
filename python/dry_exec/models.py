@@ -140,7 +140,7 @@ class StateDelta(BaseModel):
     )
     fs_mutations: list[FsMutation] = Field(
         default_factory=list,
-        description="Ephemeral filesystem mutations recorded in tmpfs overlay",
+        description="Ephemeral filesystem mutations recorded in tmpfs overlay, APFS clone, or scratch workspace",
     )
     network_mutations: list[InterceptedRequest] = Field(
         default_factory=list,

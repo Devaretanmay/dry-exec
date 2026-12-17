@@ -13,7 +13,6 @@ from dry_exec import (
 
 async def run_api_payment_exploration():
     """Explores external gateway state via the transparent proxy serving the namespace."""
-    # 1. Define schema-driven environment with transparent proxy mock endpoints
     mock_payload = '{"status": "captured", "charge_id": "ch_mock_9988", "amount": 2500}'
     env = Environment(
         name="payment_processing_sandbox",
@@ -30,7 +29,6 @@ async def run_api_payment_exploration():
 
     client = DryExecClient()
 
-    # 2. Formulate state-mutation action targeting the external payment gateway
     charge_action = Action(
         action_id="act_charge_007",
         target_resource="stripe_charge",
@@ -38,8 +36,6 @@ async def run_api_payment_exploration():
         payload={"currency": "usd", "amount": 2500, "customer": "cus_1234"},
     )
 
-    # 3. Execute in ephemeral isolation; the execution layer reaches the mock listener bound
-    #    inside its own network namespace, served by the control plane transparent proxy
     delta: StateDelta = await client.execute_ephemeral_action(
         env,
         charge_action,
@@ -50,7 +46,6 @@ async def run_api_payment_exploration():
         ),
     )
 
-    # 5. Assert deterministic boundary behavior: the request was intercepted and mocked
     assert len(delta.network_mutations) == 1
     intercepted = delta.network_mutations[0]
     assert intercepted.method == "POST"

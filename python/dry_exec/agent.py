@@ -1,9 +1,11 @@
 """Streamlined autonomous execution loop with ephemeral dry-run evaluation and self-correction."""
 
+import asyncio
+import inspect
 import json
 import os
-from collections.abc import Callable
-from typing import Any
+from collections.abc import Awaitable, Callable
+from typing import Protocol
 
 from pydantic import ValidationError
 
@@ -15,8 +17,22 @@ from dry_exec.exceptions import (
     SchemaViolationError,
     SyscallBoundaryError,
 )
-from dry_exec.models import StateDelta
+from dry_exec.models import DecisionReceipt, StateDelta
 from dry_exec.schemas import Action, Environment
+
+LlmCaller = Callable[[str, list[dict[str, str]]], str | Awaitable[str]]
+
+
+class AgentLogger(Protocol):
+    """Structural logger protocol accepted by Agent for execution tracing."""
+
+    def render_action_header(
+        self, environment: Environment, action: Action
+    ) -> None: ...
+    def render_delta(self, delta: StateDelta, trial_id: int) -> None: ...
+    def render_decision(self, decision: DecisionReceipt | None) -> None: ...
+    def render_commit_prompt(self, confirmed: bool) -> None: ...
+    def render_error(self, error: Exception, trial_id: int) -> None: ...
 
 
 class AgentExecutionResult:
@@ -53,11 +69,11 @@ class Agent:
     def __init__(
         self,
         task: str | None = None,
-        llm: Any | None = None,
-        llm_caller: Any | None = None,
+        llm: LlmCaller | None = None,
+        llm_caller: LlmCaller | None = None,
         environment: Environment | None = None,
         client: DryExecClient | None = None,
-        logger: Any | None = None,
+        logger: AgentLogger | None = None,
         max_retries: int = 3,
         workspace_dir: str | None = None,
     ):
@@ -71,29 +87,32 @@ class Agent:
         self.logger = logger
         self.max_retries = max_retries
         self.workspace_dir = workspace_dir
-        self.llm = llm or llm_caller or self._resolve_default_llm()
+        self.llm: LlmCaller = llm or llm_caller or self._resolve_default_llm()
 
-    def _resolve_default_llm(self) -> Callable[[str, list[dict[str, str]]], str]:
-        """Resolves OpenAI SDK caller if configured, or deterministic CI caller."""
-        api_key = os.environ.get("OPENAI_API_KEY")
+    def _resolve_default_llm(self) -> LlmCaller:
+        """Resolve the configured OpenAI caller or fall back to the offline mock when no API key is set."""
+        api_key = os.environ.get("OPENAI_API_KEY", "").strip()
         if api_key:
             try:
                 import openai  # type: ignore[import-not-found]
+            except ImportError as exc:
+                raise RuntimeError(
+                    "OPENAI_API_KEY is set, but the 'openai' package is not installed. "
+                    "Install openai or pass an explicit llm callable."
+                ) from exc
 
-                client = openai.OpenAI(api_key=api_key)
-                model = os.environ.get("DRY_EXEC_OPENAI_MODEL", "gpt-4.1-mini")
+            client = openai.OpenAI(api_key=api_key)
+            model = os.environ.get("DRY_EXEC_OPENAI_MODEL", "gpt-4.1-mini")
 
-                def _openai_caller(task: str, history: list[dict[str, str]]) -> str:
-                    resp = client.chat.completions.create(
-                        model=model,
-                        messages=history,
-                        temperature=0.0,
-                    )
-                    return resp.choices[0].message.content or "{}"
+            def _openai_caller(task: str, history: list[dict[str, str]]) -> str:
+                resp = client.chat.completions.create(
+                    model=model,
+                    messages=history,
+                    temperature=0.0,
+                )
+                return resp.choices[0].message.content or "{}"
 
-                return _openai_caller
-            except ImportError:
-                pass
+            return _openai_caller
         return self._default_mock_llm
 
     async def run(
@@ -105,7 +124,8 @@ class Agent:
         """Executes the autonomous loop: propose -> dry-run -> evaluate receipt -> self-correct / commit.
 
         A receipt routed to escalation halts the loop and raises DecisionEscalationError unless
-        force=True, which is the programmatic operator override.
+        force=True. Workspace mutations are committed only when both auto_commit=True and
+        workspace_dir is provided.
         """
         active_task = task or self.task
         if not active_task:
@@ -130,7 +150,15 @@ class Agent:
         conversation_history.append({"role": "user", "content": f"Task: {active_task}"})
 
         for trial in range(1, self.max_retries + 1):
-            llm_response_text = self.llm(active_task, conversation_history)
+            if inspect.iscoroutinefunction(self.llm):
+                llm_response_text = await self.llm(active_task, conversation_history)
+            else:
+                raw_result = await asyncio.to_thread(
+                    self.llm, active_task, conversation_history
+                )
+                llm_response_text = (
+                    await raw_result if inspect.isawaitable(raw_result) else raw_result
+                )
             try:
                 action_data = json.loads(llm_response_text)
                 action = Action(**action_data)
@@ -172,7 +200,6 @@ class Agent:
                     self.logger.render_delta(delta, trial_id=trial)
                     self.logger.render_decision(delta.decision)
 
-                # System-One routing: escalation halts the loop unless the commit is forced
                 enforce_escalation(delta.decision, force=force)
 
                 routing = (
@@ -292,5 +319,4 @@ class Agent:
         )
 
 
-# Backward-compatible alias
 DryExecAgent = Agent

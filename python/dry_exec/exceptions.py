@@ -8,9 +8,10 @@ class DryExecError(Exception):
 
 
 class SchemaViolationError(DryExecError):
-    """Raised synchronously in the Python layer when a proposed action breaches environment boundary schemas.
+    """Raised when a proposed action breaches environment boundary schemas.
 
-    The Rust FFI primitive is never invoked when this error is raised.
+    Enforced synchronously in the Python layer before crossing FFI and re-validated in the
+    native execution layer when invoked directly.
     """
 
     def __init__(self, message: str, invalid_target: str, violation_type: str):

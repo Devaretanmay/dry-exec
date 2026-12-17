@@ -1,19 +1,21 @@
 """dry-exec: Ephemeral execution primitive for deterministic state exploration."""
 
-import asyncio
-import concurrent.futures
 import functools
 import inspect
 import os
 import sys
 import uuid
 from collections.abc import Callable, Coroutine
-from typing import Any, TypeVar
+from typing import Any, ParamSpec, overload
 
 from dry_exec._callable import (
+    build_execute_action,
     extract_callable_source,
     validate_literal_args,
     write_temp_script,
+)
+from dry_exec._callable import (
+    exec_coro_safely as _exec_coro_safely,
 )
 from dry_exec.agent import Agent, AgentExecutionResult, DryExecAgent
 from dry_exec.client import DryExecClient, Trial
@@ -47,21 +49,7 @@ from dry_exec.models import (
 )
 from dry_exec.schemas import Action, Environment, MockResponse, SecurityLevel
 
-_T = TypeVar("_T")
-
-
-def _exec_coro_safely(coro: Coroutine[Any, Any, _T]) -> _T:
-    """Executes a coroutine safely whether inside or outside an active event loop."""
-    try:
-        loop = asyncio.get_running_loop()
-    except RuntimeError:
-        loop = None
-
-    if loop is not None and loop.is_running():
-        with concurrent.futures.ThreadPoolExecutor(max_workers=1) as executor:
-            future = executor.submit(asyncio.run, coro)
-            return future.result()
-    return asyncio.run(coro)
+_P = ParamSpec("_P")
 
 
 def _callable_command(
@@ -85,15 +73,12 @@ def _prepare_callable_action(
     kwargs: dict[str, Any],
 ) -> tuple[Action, str]:
     command, script_path = _callable_command(fn, args, kwargs)
-    action = Action(
-        action_id=f"act_{target_name}_{uuid.uuid4().hex[:6]}",
+    action = build_execute_action(
+        action_prefix="act",
         target_resource=target_name,
-        mutation_type="execute",
-        payload={
-            "args": [str(a) for a in args],
-            "kwargs": {k: str(v) for k, v in kwargs.items()},
-            "command": command,
-        },
+        command=command,
+        args=args,
+        kwargs=kwargs,
     )
     return action, script_path
 
@@ -146,8 +131,9 @@ async def _execute_with_workspace(
     return trial.delta
 
 
+@overload
 def dry_run(
-    func: Callable | None = None,
+    func: Callable[_P, Coroutine[Any, Any, Any]],
     *,
     environment: Environment | None = None,
     allowed_targets: set[str] | None = None,
@@ -155,14 +141,52 @@ def dry_run(
     commit: bool = False,
     workspace_dir: str | None = None,
     client: DryExecClient | None = None,
-):
+) -> Callable[_P, Coroutine[Any, Any, StateDelta]]: ...
+
+
+@overload
+def dry_run(
+    func: Callable[_P, Any],
+    *,
+    environment: Environment | None = None,
+    allowed_targets: set[str] | None = None,
+    memory_limit_bytes: int = 64 * 1024 * 1024,
+    commit: bool = False,
+    workspace_dir: str | None = None,
+    client: DryExecClient | None = None,
+) -> Callable[_P, StateDelta]: ...
+
+
+@overload
+def dry_run(
+    func: None = None,
+    *,
+    environment: Environment | None = None,
+    allowed_targets: set[str] | None = None,
+    memory_limit_bytes: int = 64 * 1024 * 1024,
+    commit: bool = False,
+    workspace_dir: str | None = None,
+    client: DryExecClient | None = None,
+) -> Callable[[Callable[..., Any]], Callable[..., Any]]: ...
+
+
+def dry_run(
+    func: Callable[..., Any] | None = None,
+    *,
+    environment: Environment | None = None,
+    allowed_targets: set[str] | None = None,
+    memory_limit_bytes: int = 64 * 1024 * 1024,
+    commit: bool = False,
+    workspace_dir: str | None = None,
+    client: DryExecClient | None = None,
+) -> Callable[..., Any]:
     """Decorator wrapping function execution within an ephemeral kernel isolation boundary.
 
     Returns the computed StateDelta showing exact byte/inode/network mutations.
     Host state remains untouched unless commit=True.
     """
 
-    def decorator(fn: Callable):
+    def decorator(fn: Callable[..., Any]) -> Callable[..., Any]:
         target_name = getattr(fn, "__name__", "ephemeral_target")
         target_env = environment or Environment(
             name=f"sandbox_{target_name}",
@@ -217,15 +241,39 @@ def dry_run(
     return decorator
 
 
+@overload
 def run(
-    target: Callable | str,
-    *args,
+    target: Callable[..., Coroutine[Any, Any, Any]],
+    *args: Any,
     environment: Environment | None = None,
     commit: bool = False,
     workspace_dir: str | None = None,
     client: DryExecClient | None = None,
-    **kwargs,
-) -> StateDelta:
+    **kwargs: Any,
+) -> Coroutine[Any, Any, StateDelta]: ...
+
+
+@overload
+def run(
+    target: Callable[..., Any] | str,
+    *args: Any,
+    environment: Environment | None = None,
+    commit: bool = False,
+    workspace_dir: str | None = None,
+    client: DryExecClient | None = None,
+    **kwargs: Any,
+) -> StateDelta: ...
+
+
+def run(
+    target: Callable[..., Any] | str,
+    *args: Any,
+    environment: Environment | None = None,
+    commit: bool = False,
+    workspace_dir: str | None = None,
+    client: DryExecClient | None = None,
+    **kwargs: Any,
+) -> StateDelta | Coroutine[Any, Any, StateDelta]:
     """Executes a callable or shell command within an ephemeral isolation boundary."""
     exec_client = client or DryExecClient()
 
@@ -257,7 +305,8 @@ def run(
             workspace_dir=workspace_dir,
             client=exec_client,
         )
-        return wrapper(*args, **kwargs)
+        result: StateDelta | Coroutine[Any, Any, StateDelta] = wrapper(*args, **kwargs)
+        return result
     else:
         raise TypeError(
             f"Expected callable or shell command string, got {type(target).__name__}"

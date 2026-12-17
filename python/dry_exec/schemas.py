@@ -11,9 +11,9 @@ from dry_exec.exceptions import SchemaViolationError
 class SecurityLevel(StrEnum):
     """Declared isolation strength, ordered from weakest to strongest.
 
-    The current native backends provide PROCESS isolation (Linux namespaces + seccomp, macOS
-    Seatbelt). Stronger levels are declared here so callers can fail closed instead of silently
-    accepting a weaker boundary.
+    Native backends provide PROCESS isolation by default (Linux namespaces + seccomp, macOS
+    Seatbelt) and USERNS_LANDLOCK on Linux kernels supporting unprivileged user namespaces
+    with Landlock ABI >= 3. Stronger levels fail closed instead of silently degrading.
     """
 
     NONE = "none"

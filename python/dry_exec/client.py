@@ -1,6 +1,7 @@
 """Async client for dry-exec ephemeral kernel isolation."""
 
 import asyncio
+import atexit
 import hashlib
 import importlib.util
 import os
@@ -9,10 +10,13 @@ import sys
 import tempfile
 import uuid
 import zipfile
+from collections.abc import Coroutine, Mapping
+from contextlib import AbstractAsyncContextManager
 from pathlib import Path
-from types import ModuleType
-from typing import Any
+from types import ModuleType, TracebackType
+from typing import Any, TypeVar
 
+from dry_exec._callable import extract_command_from_mapping
 from dry_exec.decision import enforce_escalation, parse_decision
 from dry_exec.exceptions import (
     IsolationSetupError,
@@ -29,6 +33,17 @@ from dry_exec.models import (
     StateDelta,
 )
 from dry_exec.schemas import Action, Environment, SecurityLevel
+
+_T = TypeVar("_T")
+_WHEEL_TEMP_DIRS: list[tempfile.TemporaryDirectory[str]] = []
+
+
+def _cleanup_wheel_temp_dirs() -> None:
+    while _WHEEL_TEMP_DIRS:
+        _WHEEL_TEMP_DIRS.pop().cleanup()
+
+
+atexit.register(_cleanup_wheel_temp_dirs)
 
 
 def _load_module_from_path(so_path: Path) -> ModuleType | None:
@@ -63,11 +78,16 @@ def _load_native_ffi() -> Any | None:
                 with zipfile.ZipFile(candidate, "r") as z:
                     for name in z.namelist():
                         if name.endswith(".so"):
-                            tmp_so = Path(tempfile.gettempdir()) / Path(name).name
+                            tmp_dir = tempfile.TemporaryDirectory(
+                                prefix="dry_exec_ffi_"
+                            )
+                            tmp_so = Path(tmp_dir.name) / Path(name).name
                             tmp_so.write_bytes(z.read(name))
                             mod = _load_module_from_path(tmp_so)
                             if mod is not None:
+                                _WHEEL_TEMP_DIRS.append(tmp_dir)
                                 return mod
+                            tmp_dir.cleanup()
             except (OSError, ImportError, zipfile.BadZipFile):
                 continue
         else:
@@ -84,12 +104,13 @@ _dry_exec_ffi: Any | None = _load_native_ffi()
 
 
 def _sanitize_credentials(
-    raw_delta: dict[str, Any], credential_masks: dict[str, str]
-) -> dict[str, Any]:
+    raw_delta: Mapping[str, Any], credential_masks: dict[str, str]
+) -> Mapping[str, Any]:
     """Sanitizes raw FFI dictionary by masking real secrets with phantom tokens."""
     if not credential_masks:
         return raw_delta
 
+    sanitized = dict(raw_delta)
     str_masks = [(real, phantom) for phantom, real in credential_masks.items() if real]
     byte_masks = [
         (real.encode("utf-8"), phantom.encode("utf-8"))
@@ -113,19 +134,19 @@ def _sanitize_credentials(
             res = res.replace(real_s, phant_s)
         return res
 
-    if "stdout" in raw_delta and isinstance(raw_delta["stdout"], (bytes, bytearray)):
-        raw_delta["stdout"] = scrub_bytes(bytes(raw_delta["stdout"]))
-    if "stderr" in raw_delta and isinstance(raw_delta["stderr"], (bytes, bytearray)):
-        raw_delta["stderr"] = scrub_bytes(bytes(raw_delta["stderr"]))
+    if "stdout" in sanitized and isinstance(sanitized["stdout"], (bytes, bytearray)):
+        sanitized["stdout"] = scrub_bytes(bytes(sanitized["stdout"]))
+    if "stderr" in sanitized and isinstance(sanitized["stderr"], (bytes, bytearray)):
+        sanitized["stderr"] = scrub_bytes(bytes(sanitized["stderr"]))
 
-    for fm in raw_delta.get("fs_mutations", []):
+    for fm in sanitized.get("fs_mutations", []):
         for d in fm.get("deltas", []):
             if "original" in d:
                 d["original"] = scrub_bytes(bytes(d["original"]))
             if "mutated" in d:
                 d["mutated"] = scrub_bytes(bytes(d["mutated"]))
 
-    for nm in raw_delta.get("network_mutations", []):
+    for nm in sanitized.get("network_mutations", []):
         if "url" in nm:
             nm["url"] = scrub_str(nm["url"])
         if "request_body" in nm:
@@ -137,14 +158,14 @@ def _sanitize_credentials(
                 scrub_str(k): scrub_str(v) for k, v in nm["headers"].items()
             }
 
-    if "decision" in raw_delta and isinstance(raw_delta["decision"], dict):
-        if "reason" in raw_delta["decision"]:
-            raw_delta["decision"]["reason"] = scrub_str(raw_delta["decision"]["reason"])
+    if "decision" in sanitized and isinstance(sanitized["decision"], dict):
+        if "reason" in sanitized["decision"]:
+            sanitized["decision"]["reason"] = scrub_str(sanitized["decision"]["reason"])
 
-    return raw_delta
+    return sanitized
 
 
-async def _wait_for_completion(awaitable):
+async def _wait_for_completion(awaitable: Coroutine[Any, Any, _T]) -> _T:
     """Keep native work alive until it is safe for its owner to clean up."""
     task = asyncio.ensure_future(awaitable)
     cancelled = False
@@ -205,8 +226,13 @@ class Trial:
         """Whether this trial has been rolled back."""
         return self._rolled_back
 
+    @property
+    def scratch_dir(self) -> str | None:
+        """Isolated scratch directory populated during this trial, if present."""
+        return self._scratch_dir
+
     async def commit(self, force: bool = False) -> None:
-        """Atomically applies trial mutations to the target workspace.
+        """Applies journaled trial mutations to the target workspace.
 
         Enforces the System-One escalation gate: halts with DecisionEscalationError
         if the receipt routes to escalation and force is False.
@@ -431,7 +457,12 @@ class Trial:
     async def __aenter__(self) -> "Trial":
         return self
 
-    async def __aexit__(self, exc_type, exc_val, exc_tb) -> None:
+    async def __aexit__(
+        self,
+        exc_type: type[BaseException] | None,
+        exc_val: BaseException | None,
+        exc_tb: TracebackType | None,
+    ) -> None:
         if not self._committed and not self._rolled_back:
             await self.rollback()
 
@@ -447,7 +478,7 @@ class DryExecClient:
 
     def _available_security_level(self) -> SecurityLevel:
         """Isolation strength the current native backend actually provides."""
-        if sys.platform not in ("linux", "darwin"):
+        if self._ffi is None or sys.platform not in ("linux", "darwin"):
             return SecurityLevel.NONE
 
         capabilities = getattr(self._ffi, "isolation_capabilities", None)
@@ -518,15 +549,35 @@ class DryExecClient:
 
     @staticmethod
     def _extract_command(action: Action) -> list[str] | None:
-        raw_command = action.payload.get("command")
-        if isinstance(raw_command, list):
-            return [str(part) for part in raw_command]
-        if isinstance(raw_command, str) and raw_command.strip():
-            return ["/bin/sh", "-c", raw_command]
-        return None
+        return extract_command_from_mapping(action.payload)
 
     @staticmethod
-    def _map_ffi_exception(exc: Exception) -> Exception:
+    def _map_ffi_exception(exc: Exception, ffi: Any | None = None) -> Exception:
+        ffi_mod = ffi if ffi is not None else _dry_exec_ffi
+        if ffi_mod is not None:
+            syscall_cls = getattr(ffi_mod, "SyscallBoundaryError", None)
+            if isinstance(syscall_cls, type) and isinstance(exc, syscall_cls):
+                return SyscallBoundaryError(
+                    str(exc),
+                    syscall_nr=getattr(exc, "syscall_nr", 0),
+                    instruction_pointer=getattr(exc, "instruction_pointer", 0),
+                )
+            delta_cls = getattr(ffi_mod, "StateDeltaComputationError", None)
+            if isinstance(delta_cls, type) and isinstance(exc, delta_cls):
+                return StateDeltaComputationError(str(exc))
+            schema_cls = getattr(ffi_mod, "SchemaViolationError", None)
+            if isinstance(schema_cls, type) and isinstance(exc, schema_cls):
+                return SchemaViolationError(
+                    str(exc),
+                    invalid_target=getattr(exc, "invalid_target", ""),
+                    violation_type=getattr(
+                        exc, "violation_type", "native_schema_boundary"
+                    ),
+                )
+            iso_cls = getattr(ffi_mod, "IsolationSetupError", None)
+            if isinstance(iso_cls, type) and isinstance(exc, iso_cls):
+                return IsolationSetupError(str(exc))
+
         exc_type = type(exc).__name__
         if exc_type == "SyscallBoundaryError" or hasattr(exc, "syscall_nr"):
             syscall_nr = getattr(exc, "syscall_nr", 0)
@@ -548,7 +599,7 @@ class DryExecClient:
 
     @staticmethod
     def _raw_to_state_delta(
-        raw_delta: dict[str, Any], environment: Environment
+        raw_delta: Mapping[str, Any], environment: Environment
     ) -> StateDelta:
         if environment.credential_masks:
             raw_delta = _sanitize_credentials(raw_delta, environment.credential_masks)
@@ -630,6 +681,29 @@ class DryExecClient:
             decision=parse_decision(raw_delta.get("decision")),
         )
 
+    def _prepare_ffi_inputs(
+        self,
+        environment: Environment,
+        action: Action,
+    ) -> tuple[
+        str,
+        list[tuple[Any, ...]] | None,
+        tuple[int, int, float],
+        list[str] | None,
+    ]:
+        self._assert_security_level(environment)
+        environment.validate_action(action)
+        return (
+            action.model_dump_json(),
+            self._build_mock_endpoint_tuples(environment),
+            (
+                environment.max_mutated_bytes,
+                environment.max_network_calls,
+                environment.max_risk_threshold,
+            ),
+            self._extract_command(action),
+        )
+
     async def _execute_internal(
         self,
         environment: Environment,
@@ -638,9 +712,12 @@ class DryExecClient:
         request_to_trigger: tuple[str, str, str] | None = None,
         workspace_root: str | None = None,
     ) -> StateDelta:
-        # 1. Synchronous schema validation gatekeeping (pre-execution boundary)
-        self._assert_security_level(environment)
-        environment.validate_action(action)
+        (
+            action_payload_json,
+            mock_endpoints_tuples,
+            decision_thresholds,
+            command,
+        ) = self._prepare_ffi_inputs(environment, action)
 
         if self._ffi is None:
             raise IsolationSetupError(
@@ -648,22 +725,14 @@ class DryExecClient:
                 "Ensure native extension is built ('maturin build' or 'pip install .')."
             )
 
-        mock_endpoints_tuples = self._build_mock_endpoint_tuples(environment)
-        action_payload_json = action.model_dump_json()
         tmpfs_path = (
             environment.allowed_filesystem_roots[0]
             if environment.allowed_filesystem_roots
             else "/tmp/dry_exec_ephemeral"
         )
-        decision_thresholds = (
-            environment.max_mutated_bytes,
-            environment.max_network_calls,
-            environment.max_risk_threshold,
-        )
-        command = self._extract_command(action)
 
         try:
-            raw_delta: dict[str, Any] = await _wait_for_completion(
+            raw_delta: Mapping[str, Any] = await _wait_for_completion(
                 asyncio.to_thread(
                     self._ffi.execute_isolated_action,
                     action_payload_json,
@@ -680,21 +749,15 @@ class DryExecClient:
                 )
             )
         except Exception as exc:
-            raise self._map_ffi_exception(exc) from exc
+            raise self._map_ffi_exception(exc, self._ffi) from exc
 
         return self._raw_to_state_delta(raw_delta, environment)
 
     async def _clone_workspace(self, source: str, destination: str) -> None:
         clone_fn = getattr(self._ffi, "clone_directory", None) if self._ffi else None
-        if clone_fn is not None:
-            try:
-                await _wait_for_completion(
-                    asyncio.to_thread(clone_fn, source, destination)
-                )
-                return
-            except Exception as exc:
-                if "overlaps the source tree" in str(exc):
-                    raise
+        if callable(clone_fn):
+            await _wait_for_completion(asyncio.to_thread(clone_fn, source, destination))
+            return
         await _wait_for_completion(
             asyncio.to_thread(
                 shutil.copytree,
@@ -738,27 +801,26 @@ class DryExecClient:
             and request_to_trigger is None
             and callable(run_native_fn)
         ):
-            self._assert_security_level(environment)
-            environment.validate_action(action)
+            (
+                action_payload_json,
+                mock_endpoints_tuples,
+                decision_thresholds,
+                prepared_command,
+            ) = self._prepare_ffi_inputs(environment, action)
             resolved_ws: str | None = None
             if workspace_dir is not None:
                 resolved_ws = await asyncio.to_thread(
                     self._resolve_workspace_dir, workspace_dir
                 )
-            decision_thresholds = (
-                environment.max_mutated_bytes,
-                environment.max_network_calls,
-                environment.max_risk_threshold,
-            )
             try:
                 raw_delta, native_trial = await _wait_for_completion(
                     asyncio.to_thread(
                         run_native_fn,
-                        action.model_dump_json(),
+                        action_payload_json,
                         environment.memory_limit_bytes,
-                        self._build_mock_endpoint_tuples(environment),
+                        mock_endpoints_tuples,
                         decision_thresholds,
-                        command,
+                        prepared_command,
                         sorted(environment.allowed_mutation_targets),
                         resolved_ws,
                         environment.minimum_security_level
@@ -766,7 +828,7 @@ class DryExecClient:
                     )
                 )
             except Exception as exc:
-                raise self._map_ffi_exception(exc) from exc
+                raise self._map_ffi_exception(exc, self._ffi) from exc
 
             delta = self._raw_to_state_delta(raw_delta, environment)
             return Trial(
@@ -823,7 +885,7 @@ class DryExecClient:
         workspace_dir: str | None = None,
         trigger_blocked_syscall: bool = False,
         request_to_trigger: tuple[str, str, str] | None = None,
-    ):
+    ) -> AbstractAsyncContextManager[Trial]:
         """Async context manager for an ephemeral trial."""
 
         class _TrialContextManager:
@@ -841,7 +903,12 @@ class DryExecClient:
                 )
                 return self._trial
 
-            async def __aexit__(self, exc_type, exc_val, exc_tb) -> None:
+            async def __aexit__(
+                self,
+                exc_type: type[BaseException] | None,
+                exc_val: BaseException | None,
+                exc_tb: TracebackType | None,
+            ) -> None:
                 if (
                     self._trial
                     and not self._trial.is_committed

@@ -1,15 +1,37 @@
 """Internal AST callable extraction and temporary runner script helpers."""
 
 import ast
+import asyncio
+import concurrent.futures
 import inspect
 import tempfile
 import textwrap
-from collections.abc import Callable, Mapping
-from typing import Any
+import uuid
+from collections.abc import Callable, Coroutine, Mapping
+from typing import TYPE_CHECKING, Any, TypeVar
+
+if TYPE_CHECKING:
+    from dry_exec.schemas import Action
+
+_T = TypeVar("_T")
 
 
 class NonLiteralArgumentError(TypeError):
     """Raised when sandboxed callable arguments cannot safely round-trip via ast.literal_eval."""
+
+
+def exec_coro_safely(coro: Coroutine[Any, Any, _T]) -> _T:
+    """Execute a coroutine from synchronous code even when an event loop is already running."""
+    try:
+        loop = asyncio.get_running_loop()
+    except RuntimeError:
+        loop = None
+
+    if loop is not None and loop.is_running():
+        with concurrent.futures.ThreadPoolExecutor(max_workers=1) as executor:
+            future = executor.submit(asyncio.run, coro)
+            return future.result()
+    return asyncio.run(coro)
 
 
 def validate_literal_args(
@@ -26,7 +48,7 @@ def validate_literal_args(
     except (ValueError, SyntaxError, TypeError, MemoryError, RecursionError) as exc:
         raise NonLiteralArgumentError(
             "Sandboxed callables accept only literal-serializable arguments "
-            "(str, bytes, int, float, bool, None, tuple, list, dict, set); "
+            "(str, bytes, int, float, bool, None, tuple, list, dict, non-empty set); "
             "pass custom objects as serialized primitives instead."
         ) from exc
 
@@ -48,6 +70,43 @@ def extract_callable_source(fn: Callable[..., Any]) -> str:
     )
     definition.decorator_list = []
     return ast.unparse(definition)
+
+
+def extract_command_from_mapping(container: Mapping[str, Any]) -> list[str] | None:
+    """Extract an argv command list from an action payload or fallback kwargs mapping."""
+    raw_command = container.get("command")
+    if isinstance(raw_command, list):
+        return [str(part) for part in raw_command]
+    if isinstance(raw_command, str) and raw_command.strip():
+        return ["/bin/sh", "-c", raw_command]
+    return None
+
+
+def build_execute_action(
+    *,
+    action_prefix: str,
+    target_resource: str,
+    command: list[str],
+    args: tuple[Any, ...],
+    kwargs: Mapping[str, Any],
+    extra_payload: Mapping[str, Any] | None = None,
+) -> "Action":
+    """Construct a validated execution Action from resolved command argv and call arguments."""
+    from dry_exec.schemas import Action
+
+    payload: dict[str, Any] = {
+        "args": [str(a) for a in args],
+        "kwargs": {k: str(v) for k, v in kwargs.items()},
+        "command": command,
+    }
+    if extra_payload:
+        payload.update(extra_payload)
+    return Action(
+        action_id=f"{action_prefix}_{target_resource}_{uuid.uuid4().hex[:6]}",
+        target_resource=target_resource,
+        mutation_type="execute",
+        payload=payload,
+    )
 
 
 def write_temp_script(script: str, *, prefix: str, directory: str | None = None) -> str:

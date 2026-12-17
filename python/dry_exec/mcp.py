@@ -2,34 +2,35 @@
 
 Enables AI agents to execute MCP tools and arbitrary callable actions within an ephemeral
 kernel-isolated boundary, returning deterministic state deltas, decision receipts, and
-safe tool execution outputs. Zero external runtime dependencies required.
+safe tool execution outputs.
 """
 
 import asyncio
 import functools
-import inspect
 import json
 import os
 import stat
 import sys
 import tempfile
 import uuid
-from collections.abc import Callable
+from collections.abc import Awaitable, Callable
 from pathlib import Path
-from typing import Any
+from typing import Any, overload
 
 from pydantic import BaseModel, ConfigDict, Field
 
 from dry_exec._callable import (
     NonLiteralArgumentError,
+    build_execute_action,
     extract_callable_source,
+    extract_command_from_mapping,
     validate_literal_args,
     write_temp_script,
 )
 from dry_exec.client import DryExecClient
 from dry_exec.decision import enforce_escalation
 from dry_exec.models import DecisionReceipt, StateDelta
-from dry_exec.schemas import Action, Environment
+from dry_exec.schemas import Environment
 
 
 class SandboxedToolResult(BaseModel):
@@ -114,27 +115,20 @@ async def sandboxed_mcp_call(
     except NonLiteralArgumentError:
         raise
     except (TypeError, OSError) as error:
-        # Fallback if function source cannot be extracted (built-in or C-extension)
-        raw_cmd = kwargs.get("command")
-        if isinstance(raw_cmd, list):
-            command = raw_cmd
-        elif isinstance(raw_cmd, str) and raw_cmd.strip():
-            command = ["/bin/sh", "-c", raw_cmd]
-        else:
+        # Built-in or C-extension functions lack inspectable Python source.
+        command = extract_command_from_mapping(kwargs)
+        if command is None:
             raise TypeError(
                 "Tool source is unavailable; supply an explicit command"
             ) from error
 
-    action = Action(
-        action_id=f"mcp_act_{tool_name}_{uuid.uuid4().hex[:6]}",
+    action = build_execute_action(
+        action_prefix="mcp_act",
         target_resource=tool_name,
-        mutation_type="execute",
-        payload={
-            "tool": tool_name,
-            "args": [str(a) for a in args],
-            "kwargs": {k: str(v) for k, v in kwargs.items()},
-            "command": command,
-        },
+        command=command,
+        args=args,
+        kwargs=kwargs,
+        extra_payload={"tool": tool_name},
     )
 
     trial = None
@@ -146,8 +140,8 @@ async def sandboxed_mcp_call(
         )
 
         result = None
-        if trial._scratch_dir:
-            res_path = Path(trial._scratch_dir) / result_file_name
+        if trial.scratch_dir:
+            res_path = Path(trial.scratch_dir) / result_file_name
             # Open without following links or blocking on tool-created FIFOs, then check the
             # opened inode so a background tool cannot race a separate pathname check.
             try:
@@ -186,51 +180,60 @@ async def sandboxed_mcp_call(
             await asyncio.to_thread(Path(script_path).unlink, missing_ok=True)
 
 
+@overload
 def sandboxed_mcp_tool(
-    func: Callable | None = None,
+    func: Callable[..., Any],
     *,
     environment: Environment | None = None,
     workspace_dir: str | None = None,
     auto_commit: bool = False,
     client: DryExecClient | None = None,
+) -> Callable[..., Awaitable[SandboxedToolResult]]: ...
+
+
+@overload
+def sandboxed_mcp_tool(
+    func: None = None,
+    *,
+    environment: Environment | None = None,
+    workspace_dir: str | None = None,
+    auto_commit: bool = False,
+    client: DryExecClient | None = None,
+) -> Callable[[Callable[..., Any]], Callable[..., Awaitable[SandboxedToolResult]]]: ...
+
+
+def sandboxed_mcp_tool(
+    func: Callable[..., Any] | None = None,
+    *,
+    environment: Environment | None = None,
+    workspace_dir: str | None = None,
+    auto_commit: bool = False,
+    client: DryExecClient | None = None,
+) -> (
+    Callable[..., Awaitable[SandboxedToolResult]]
+    | Callable[[Callable[..., Any]], Callable[..., Awaitable[SandboxedToolResult]]]
 ):
-    """Decorator wrapping an MCP tool function in an ephemeral kernel isolation trial."""
+    """Decorator wrapping a sync or async MCP tool function in an isolated trial.
 
-    def decorator(fn: Callable) -> Callable:
-        if inspect.iscoroutinefunction(fn):
+    Decorated tools always return an async coroutine resolving to SandboxedToolResult.
+    """
 
-            @functools.wraps(fn)
-            async def async_mcp_wrapper(
-                *args: Any, **kwargs: Any
-            ) -> SandboxedToolResult:
-                return await sandboxed_mcp_call(
-                    fn,
-                    *args,
-                    environment=environment,
-                    workspace_dir=workspace_dir,
-                    auto_commit=auto_commit,
-                    client=client,
-                    **kwargs,
-                )
+    def decorator(
+        fn: Callable[..., Any],
+    ) -> Callable[..., Awaitable[SandboxedToolResult]]:
+        @functools.wraps(fn)
+        async def mcp_wrapper(*args: Any, **kwargs: Any) -> SandboxedToolResult:
+            return await sandboxed_mcp_call(
+                fn,
+                *args,
+                environment=environment,
+                workspace_dir=workspace_dir,
+                auto_commit=auto_commit,
+                client=client,
+                **kwargs,
+            )
 
-            return async_mcp_wrapper
-        else:
-
-            @functools.wraps(fn)
-            async def sync_mcp_wrapper(
-                *args: Any, **kwargs: Any
-            ) -> SandboxedToolResult:
-                return await sandboxed_mcp_call(
-                    fn,
-                    *args,
-                    environment=environment,
-                    workspace_dir=workspace_dir,
-                    auto_commit=auto_commit,
-                    client=client,
-                    **kwargs,
-                )
-
-            return sync_mcp_wrapper
+        return mcp_wrapper
 
     if func is not None:
         return decorator(func)
