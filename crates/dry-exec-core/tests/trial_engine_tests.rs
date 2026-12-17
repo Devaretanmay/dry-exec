@@ -411,3 +411,56 @@ fn timeout_and_bounded_stdio_and_unsupported_limits_enforced() {
     let d = tempdir().unwrap();
     assert!(FsSnapshot::capture(d.path()).is_ok());
 }
+
+#[test]
+fn commit_replaces_baseline_file_with_directory_and_recovers_on_fault() {
+    let ws = tempdir().unwrap();
+    fs::write(ws.path().join("a"), "before").unwrap();
+
+    let cfg = TrialConfig::new(
+        Some(ws.path().to_path_buf()),
+        vec![
+            "/bin/sh".into(),
+            "-c".into(),
+            "rm a && mkdir a && printf after > a/b.txt".into(),
+        ],
+    );
+
+    // Fault mid-commit after creating the replacement dir must cleanly restore file `a`.
+    let trial_fault = run_workspace_trial(&cfg).unwrap();
+    let hook: CommitHook = Box::new(|stage| {
+        if matches!(stage, CommitFaultStage::BeforeCommitFinalize) {
+            return Err("simulated finalize failure".into());
+        }
+        Ok(())
+    });
+    assert!(matches!(
+        trial_fault.commit_with_hook(CommitAuthorization::Normal, Some(&hook)),
+        Err(TrialError::CommitFailed {
+            recovery_needed: false,
+            ..
+        })
+    ));
+    assert!(ws.path().join("a").is_file());
+    assert_eq!(fs::read_to_string(ws.path().join("a")).unwrap(), "before");
+
+    // Clean commit replaces file `a` with directory `a/b.txt`.
+    let trial_ok = run_workspace_trial(&cfg).unwrap();
+    trial_ok.commit(CommitAuthorization::Normal).unwrap();
+    assert!(ws.path().join("a").is_dir());
+    assert_eq!(
+        fs::read_to_string(ws.path().join("a/b.txt")).unwrap(),
+        "after"
+    );
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn macos_rejects_rootless_workspace_trial_config() {
+    let mut cfg = TrialConfig::new(None, vec!["/bin/sh".into(), "-c".into(), "true".into()]);
+    cfg.rootless = true;
+    assert!(matches!(
+        run_workspace_trial(&cfg),
+        Err(TrialError::IsolationSetup(_))
+    ));
+}

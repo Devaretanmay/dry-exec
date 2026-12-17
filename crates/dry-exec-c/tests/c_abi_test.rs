@@ -618,3 +618,35 @@ fn live_http_proxy_network_getters_and_schema_breaches() {
 
     dryexec_trial_free(trial);
 }
+
+#[cfg(target_os = "macos")]
+#[test]
+fn ffi_macos_rejects_rootless_option() {
+    let sh = CString::new("/bin/sh").unwrap();
+    let dash_c = CString::new("-c").unwrap();
+    let true_c = CString::new("true").unwrap();
+    let argv: [*const c_char; 3] = [sh.as_ptr(), dash_c.as_ptr(), true_c.as_ptr()];
+
+    let mut opts = std::mem::MaybeUninit::<DryexecTrialOptions>::zeroed();
+    assert_eq!(
+        dryexec_trial_options_init(
+            opts.as_mut_ptr(),
+            std::mem::size_of::<DryexecTrialOptions>(),
+        ),
+        DryexecStatus::Ok
+    );
+    let mut opts = unsafe { opts.assume_init() };
+    opts.argv = argv.as_ptr();
+    opts.argc = argv.len();
+    opts.rootless = true;
+
+    let mut trial: *mut DryexecTrial = std::ptr::null_mut();
+    let mut err: *mut DryexecError = std::ptr::null_mut();
+    assert_eq!(
+        dryexec_trial_run(&opts, &mut trial, &mut err),
+        DryexecStatus::IsolationSetup
+    );
+    assert!(trial.is_null());
+    assert_eq!(dryexec_error_code(err), DryexecStatus::IsolationSetup);
+    dryexec_error_free(err);
+}

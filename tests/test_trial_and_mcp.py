@@ -328,6 +328,15 @@ async def test_credential_phantom_token_masking():
 
     assert delta.decision is not None
     assert "sk-live-secret-12345" not in delta.decision.reason
+
+    # Verify list[int] FFI buffers and overlapping secrets scrub longest-secret-first.
+    list_delta = await DryExecClient(
+        ffi_module=MockFFI({"stdout": list(b"token=sk-12345")})
+    ).execute_ephemeral_action(
+        Environment(credential_masks={"PH_SHORT": "sk-12", "PH_LONG": "sk-12345"}),
+        action,
+    )
+    assert list_delta.stdout == b"token=PH_LONG"
     assert "PHANTOM_KEY" in delta.decision.reason
 
 
@@ -638,16 +647,31 @@ async def test_run_trial_rejects_missing_workspace(tmp_path):
 
 
 def test_input_guards_and_linux_capability_downgrade(monkeypatch):
-    """Invalid retries/commands are rejected loudly and missing Linux Landlock maps to NONE."""
+    """Invalid retries/commands/workspaces fail loudly and missing Linux Landlock maps to NONE."""
     import dry_exec
-    from dry_exec import Agent, SecurityLevel
+    from dry_exec import Agent, SchemaViolationError, SecurityLevel, dry_run
 
     with pytest.raises(ValueError, match="max_retries"):
         Agent(max_retries=0)
+    with pytest.raises(ValueError, match="workspace_dir"):
+        Agent(workspace_dir="")
     with pytest.raises(ValueError, match="Command string"):
         dry_exec.run("   ")
+    with pytest.raises(ValueError, match="argv sequence"):
+        dry_exec.run([])
+    with pytest.raises(ValueError, match="workspace_dir"):
+        dry_exec.run("echo hi", commit=True)
+    with pytest.raises(ValueError, match="workspace_dir"):
+        dry_exec.run("echo hi", commit=True, workspace_dir="")
     with pytest.raises(TypeError, match="Command target"):
         dry_exec.run(b"ls")  # type: ignore[arg-type]
+
+    @dry_run(allowed_targets=set())
+    def locked_target() -> None:
+        pass
+
+    with pytest.raises(SchemaViolationError):
+        locked_target()
 
     class _NoLandlockFFI:
         @staticmethod

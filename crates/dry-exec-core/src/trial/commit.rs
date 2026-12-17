@@ -382,7 +382,9 @@ fn detect_workspace_conflicts(
                     rel.display()
                 )));
             }
-            (None, Err(err)) if err.kind() == std::io::ErrorKind::NotFound => {}
+            (None, Err(err))
+                if err.kind() == std::io::ErrorKind::NotFound
+                    || is_replaced_non_dir_ancestor(rel, &err, snapshot, ops) => {}
             (None, Err(err)) => {
                 return Err(TrialError::WorkspaceConflict(format!(
                     "Unable to inspect workspace path {}: {err}",
@@ -436,6 +438,28 @@ fn detect_workspace_conflicts(
         }
     }
     Ok(())
+}
+
+fn is_replaced_non_dir_ancestor(
+    rel: &Path,
+    err: &std::io::Error,
+    snapshot: &FsSnapshot,
+    ops: &BTreeMap<PathBuf, (PendingOp, &FsMutation)>,
+) -> bool {
+    if err.kind() != std::io::ErrorKind::NotADirectory && err.raw_os_error() != Some(libc::ENOTDIR)
+    {
+        return false;
+    }
+    rel.ancestors()
+        .skip(1)
+        .take_while(|anc| !anc.as_os_str().is_empty())
+        .any(|anc| {
+            snapshot
+                .records
+                .get(anc)
+                .is_some_and(|rec| (rec.mode & 0o170000) != 0o040000)
+                && ops.get(anc).is_some_and(|(op, _)| *op == PendingOp::Apply)
+        })
 }
 
 fn classify_relative_path(raw: &Path, scratch: &Path) -> Result<Option<PathBuf>, TrialError> {

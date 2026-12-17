@@ -189,7 +189,9 @@ def dry_run(
         target_name = getattr(fn, "__name__", "ephemeral_target")
         target_env = environment or Environment(
             name=f"sandbox_{target_name}",
-            allowed_mutation_targets=allowed_targets or {"*"},
+            allowed_mutation_targets=(
+                allowed_targets if allowed_targets is not None else {"*"}
+            ),
             memory_limit_bytes=memory_limit_bytes,
         )
         exec_client = client or DryExecClient()

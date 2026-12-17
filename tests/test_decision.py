@@ -131,6 +131,8 @@ async def test_agent_halts_on_escalation(monkeypatch):
     """Verify the autonomous execution loop halts instead of committing an escalated delta."""
     import dry_exec.agent
 
+    monkeypatch.delenv("OPENAI_API_KEY", raising=False)
+
     async def mock_exec(*args, **kwargs):
         return _escalated_delta()
 
@@ -148,6 +150,8 @@ async def test_agent_halts_on_escalation(monkeypatch):
 async def test_agent_force_bypasses_escalation_without_claiming_commit(monkeypatch):
     """A forced run without a workspace must not report a durable commit it never applied."""
     import dry_exec.agent
+
+    monkeypatch.delenv("OPENAI_API_KEY", raising=False)
 
     async def mock_exec(*args, **kwargs):
         return _escalated_delta()

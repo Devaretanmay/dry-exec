@@ -51,11 +51,13 @@ def _sanitize_credentials(
     raw_delta: Mapping[str, Any], credential_masks: dict[str, str]
 ) -> dict[str, Any]:
     """Return a non-mutating scrubbed copy of `raw_delta` with real secrets masked."""
-    str_masks = [(real, phantom) for phantom, real in credential_masks.items() if real]
+    str_masks = sorted(
+        ((real, phantom) for phantom, real in credential_masks.items() if real),
+        key=lambda pair: len(pair[0]),
+        reverse=True,
+    )
     byte_masks = [
-        (real.encode("utf-8"), phantom.encode("utf-8"))
-        for phantom, real in credential_masks.items()
-        if real
+        (real.encode("utf-8"), phantom.encode("utf-8")) for real, phantom in str_masks
     ]
 
     def scrub_bytes(b: bytes | bytearray | list[int]) -> bytes:
@@ -87,7 +89,7 @@ def _sanitize_credentials(
 
     for stream in ("stdout", "stderr"):
         val = sanitized.get(stream)
-        if isinstance(val, (bytes, bytearray)):
+        if isinstance(val, (bytes, bytearray, list)):
             sanitized[stream] = scrub_bytes(val)
 
     if "memory_mutations" in sanitized:
@@ -164,8 +166,6 @@ class Trial:
         _native_trial: Any | None = None,
     ):
         self._delta = delta
-        self._environment = environment
-        self._action = action
         self._scratch_dir = scratch_dir
         self._workspace_dir = workspace_dir
         self._ephemeral_dir = ephemeral_dir
@@ -759,6 +759,8 @@ class DryExecClient:
 
     @staticmethod
     def _resolve_workspace_dir(workspace_dir: str) -> str:
+        if not workspace_dir.strip():
+            raise ValueError("workspace_dir must not be empty")
         ws_path = Path(workspace_dir).resolve()
         if not ws_path.is_dir():
             raise FileNotFoundError(

@@ -47,8 +47,9 @@ def test_example_langchain_tool():
 
 
 @pytest.mark.asyncio
-async def test_example_native_agent():
+async def test_example_native_agent(monkeypatch):
     """Verify native agent loop example executes and self-corrects successfully."""
     from examples.getting_started.native_agent import main as native_agent_main
 
+    monkeypatch.delenv("OPENAI_API_KEY", raising=False)
     await native_agent_main()

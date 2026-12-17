@@ -66,6 +66,8 @@ class Agent:
     ):
         if max_retries < 1:
             raise ValueError("max_retries must be >= 1")
+        if workspace_dir is not None and not workspace_dir.strip():
+            raise ValueError("workspace_dir must not be empty")
         self.task = task
         self.environment = environment or Environment(
             name="ephemeral_agent_sandbox",
@@ -169,7 +171,7 @@ class Agent:
                 # A workspace-backed commit runs the trial exactly once. Without a workspace the
                 # loop can only evaluate the delta; it must not claim a durable commit it cannot
                 # apply.
-                if auto_commit and self.workspace_dir:
+                if auto_commit and self.workspace_dir is not None:
                     trial_result = await self.client.run_trial(
                         self.environment,
                         action,

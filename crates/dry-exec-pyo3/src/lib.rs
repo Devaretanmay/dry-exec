@@ -204,12 +204,6 @@ fn run_core_trial(
     rootless: bool,
 ) -> PyResult<dry_exec_core::trial::TrialHandle> {
     validate_thresholds(decision_thresholds)?;
-    #[cfg(target_os = "macos")]
-    if rootless {
-        return Err(IsolationSetupError::new_err(
-            "Rootless user-namespace isolation is supported only on Linux; unset rootless on macOS",
-        ));
-    }
     let (extra_read_paths, extra_exec_paths) =
         detect_python_runtime_paths(py, Some(argv.as_slice()))?;
 

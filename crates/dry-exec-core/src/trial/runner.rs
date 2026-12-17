@@ -52,6 +52,14 @@ pub fn run_workspace_trial(config: &TrialConfig) -> Result<TrialHandle, TrialErr
         )));
     }
 
+    #[cfg(target_os = "macos")]
+    if config.rootless {
+        return Err(TrialError::IsolationSetup(
+            "Rootless user-namespace isolation is supported only on Linux; unset rootless on macOS"
+                .to_string(),
+        ));
+    }
+
     assert_security_level(config.minimum_security_level)?;
 
     let trial_root = TolerantTempDir::new(TempDir::new().map_err(|e| {
