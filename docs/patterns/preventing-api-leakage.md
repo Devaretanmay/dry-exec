@@ -13,7 +13,6 @@ import asyncio
 from dry_exec import Action, DryExecClient, Environment, MockResponse
 
 async def run_payment_trial():
-    # 1. Register only permitted endpoints with deterministic mock responses
     env = Environment(
         name="payments-trial",
         allowed_mutation_targets={"payment-preview"},
@@ -25,7 +24,6 @@ async def run_payment_trial():
         },
     )
 
-    # 2. Propose the action
     action = Action(
         action_id="quote-001",
         target_resource="payment-preview",
@@ -33,10 +31,8 @@ async def run_payment_trial():
         payload={"command": ["python3", "tools/fetch_quote.py"]},
     )
 
-    # 3. Execute behind the transparent proxy boundary
     delta = await DryExecClient().execute_ephemeral_action(env, action)
 
-    # 4. Verify zero unexpected network calls occurred
     assert delta.schema_breaches == 0, f"Leaked {delta.schema_breaches} unauthorized API calls!"
     for req in delta.network_mutations:
         print(f"Intercepted: {req.method} {req.url} -> HTTP {req.response_status}")
@@ -47,6 +43,6 @@ asyncio.run(run_payment_trial())
 ## How mock interception works
 
 1. **Loopback rerouting**: On Linux, `CLONE_NEWNET` leaves network interfaces unconfigured except for loopback, forcing traffic through the local proxy. On macOS, Seatbelt and proxy environment variables redirect outbound requests.
-2. **HTTPS handling**: HTTPS requests via HTTP `CONNECT` tunneling receive an ephemeral per-host certificate generated dynamically in memory.
+2. **HTTPS handling**: HTTPS requests via HTTP `CONNECT` tunneling receive an ephemeral per-host self-signed certificate generated dynamically in memory (clients testing HTTPS `CONNECT` against the mock proxy must configure an isolated TLS context accordingly).
 3. **Deterministic auditing**: Every intercepted request is captured in `delta.network_mutations`, including request method, path, headers, request body, and mock response status.
-4. **Schema breach detection**: If your code calls an unregistered endpoint (e.g., `POST https://api.sendgrid.com/v3/mail/send`), the proxy returns HTTP 400 Bad Request and increments `delta.schema_breaches`.
+4. **Schema breach detection**: If your code calls an unregistered endpoint or disallowed host (e.g., `POST https://api.sendgrid.com/v3/mail/send`), the proxy returns HTTP `403 Forbidden` (or HTTP `400 Bad Request` on malformed HTTP framing) and increments `delta.schema_breaches`.

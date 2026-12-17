@@ -53,7 +53,19 @@ class MockFFI:
             "stderr": b"",
             "exit_code": 0,
             "memory_mutations": [],
-            "fs_mutations": [],
+            "fs_mutations": [
+                {
+                    "mutation_type": "modified",
+                    "path": "config.env",
+                    "deltas": [
+                        {
+                            "offset": 0,
+                            "original": b"TOKEN=old",
+                            "mutated": b"TOKEN=sk-live-secret-12345",
+                        }
+                    ],
+                }
+            ],
             "network_mutations": [],
             "decision": {
                 "choice": "allowed",
@@ -90,7 +102,7 @@ async def test_trial_commit_and_rollback_workspace_sync():
                 mutation_type="modify",
             )
 
-            # 1. Test Rollback: target remains unchanged
+            # Rollback preserves target workspace content.
             trial = Trial(
                 delta=delta,
                 environment=env,
@@ -102,7 +114,7 @@ async def test_trial_commit_and_rollback_workspace_sync():
             assert trial.is_rolled_back
             assert ws_file.read_text() == "initial content"
 
-        # 2. Test Commit: target is updated atomically
+        # Commit applies journaled mutation to target workspace.
         with tempfile.TemporaryDirectory() as scratch_dir_2:
             scratch_file_2 = Path(scratch_dir_2) / "target.txt"
             scratch_file_2.write_text("committed content")
@@ -214,7 +226,19 @@ async def test_credential_phantom_token_masking():
         "schema_breaches": 0,
         "duration_nanos": 5000,
         "exit_code": 0,
-        "fs_mutations": [],
+        "fs_mutations": [
+            {
+                "mutation_type": "modified",
+                "path": "config.env",
+                "deltas": [
+                    {
+                        "offset": 0,
+                        "original": b"TOKEN=old",
+                        "mutated": b"TOKEN=sk-live-secret-12345",
+                    }
+                ],
+            }
+        ],
         "network_mutations": [
             {
                 "method": "POST",
@@ -250,6 +274,10 @@ async def test_credential_phantom_token_masking():
     assert b"sk-live-secret-12345" not in delta.stderr
     assert b"PHANTOM_KEY" in delta.stderr
 
+    fs_delta = delta.fs_mutations[0].deltas[0]
+    assert b"sk-live-secret-12345" not in fs_delta.mutated
+    assert b"PHANTOM_KEY" in fs_delta.mutated
+
     net = delta.network_mutations[0]
     assert "sk-live-secret-12345" not in net.url
     assert "PHANTOM_KEY" in net.url
@@ -260,6 +288,7 @@ async def test_credential_phantom_token_masking():
     assert b"sk-live-secret-12345" not in net.response_body
     assert b"PHANTOM_KEY" in net.response_body
 
+    assert delta.decision is not None
     assert "sk-live-secret-12345" not in delta.decision.reason
     assert "PHANTOM_KEY" in delta.decision.reason
 
@@ -279,6 +308,7 @@ async def test_sandboxed_mcp_tool_decorator_and_call():
     assert result.result is None
     assert result.committed is False
     assert calls == []
+    assert result.delta.decision is not None
     assert result.delta.decision.choice == Choice.ALLOWED
 
     # Direct functional call test

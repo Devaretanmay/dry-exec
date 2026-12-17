@@ -41,7 +41,7 @@ The mental model: **`git diff` for runtime execution.**
 | Autonomous decisions from raw text | Typed `StateDelta` receipt and $O(1)$ decision routing |
 | Deferred execution escapes (.git/hooks, shell rc, .pth) | Categorical violation routing via deferred execution scanner |
 | Real secret exfiltration during execution | Phantom token masking across stdout, stderr, network, and receipts |
-| Uncontrolled tool side-effects | Zero-dependency MCP sandbox wrapper (`@sandboxed_mcp_tool`) |
+| Uncontrolled tool side-effects | Self-contained MCP sandbox wrapper (`@sandboxed_mcp_tool`) |
 | Unclean state recovery on failure | Journaled `Trial` lifecycle with recovery and rollback by default |
 
 ---
@@ -113,7 +113,7 @@ async def main():
 asyncio.run(main())
 ```
 
-Commands execute with their working directory set to the ephemeral root. Absolute paths outside that root are read-only inside the Linux mount namespace, and a Landlock write boundary (ABI 3 or newer) denies writes outside the ephemeral root and workspace even if the child remounts the host tree writable inside its namespace. Older Landlock ABIs lack file-truncation containment and are rejected.
+Commands execute with their working directory set to the ephemeral root (or workspace copy when attached). Absolute paths outside permitted roots are read-only inside the Linux mount namespace; when `SecurityLevel.USERNS_LANDLOCK` is requested, Landlock (ABI >= 3) enforces path-level write containment even against in-namespace remounts (older ABIs fail closed).
 
 <br>
 
@@ -192,8 +192,9 @@ closed with `IsolationSetupError`; it never silently degrades.
 ```python
 from dry_exec import Environment, SecurityLevel
 
+# Succeeds on Linux kernels with unprivileged userns + Landlock ABI >= 3;
+# raises IsolationSetupError on macOS or kernels lacking those capabilities.
 env = Environment(minimum_security_level=SecurityLevel.USERNS_LANDLOCK)
-# Raises IsolationSetupError: this backend provides only process isolation.
 ```
 
 On macOS, network access is limited to the registered loopback proxy port. Without a proxy,
@@ -206,13 +207,13 @@ plain HTTP requests to any other host are refused with `403` and counted as sche
 
 ### 6. Sandboxed MCP tools (Model Context Protocol)
 
-Execute Model Context Protocol tools and agent tool functions inside kernel-level isolation with zero external runtime dependencies:
+Execute Model Context Protocol tools and agent tool functions inside kernel-level isolation (always awaiting the returned `SandboxedToolResult`, and applying commits only when `workspace_dir` is provided):
 
 ```python
 import asyncio
 from dry_exec import sandboxed_mcp_tool, SandboxedToolResult
 
-@sandboxed_mcp_tool(auto_commit=True)
+@sandboxed_mcp_tool(workspace_dir="./my_project", auto_commit=True)
 async def execute_query(sql: str) -> str:
     # Runs inside isolated boundary; persistent hook mutations trigger categorical escalation
     return "Query executed successfully"
@@ -226,44 +227,48 @@ asyncio.run(main())
 
 ---
 
-## Architecture: dual-backend engine
+## Architecture: shared trial engine & dual-backend core
 
-`dry-exec` features a **native dual-backend architecture**. It automatically detects the host operating system and compiles to native kernel primitives. Decision routing is sub-millisecond; end-to-end latency is dominated by the executed action:
-
-```
-                            dry-exec architecture
-                                       │
-            ┌──────────────────────────┴──────────────────────────┐
-            ▼                                                     ▼
-      Linux Backend                                         macOS Backend
-   (Production & Cloud)                                  (Local Development)
-─────────────────────────                             ─────────────────────────
-• Linux Namespaces (PID, NET, MNT)                    • Apple Seatbelt (sandbox_init)
-• Read-only host remount + sterile /proc              • APFS Copy-on-Write (clonefile)
-• Landlock write containment                          • Transparent Loopback Proxy
-• seccomp-BPF TRAP filter
-• /proc/[pid]/pagemap soft-dirty
-• Zero Docker needed                                  • Zero Docker needed
-```
+`dry-exec` routes both Python SDK (`DryExecClient`) and zero-Python C/C++ consumers (`libdryexec`) through one shared Rust engine (`dry-exec-core::trial`). Decision routing is sub-millisecond; end-to-end latency is dominated by the executed action:
 
 ```
-  Autonomous Execution Loop (Python SDK)
-  ┌──────────────────────────────────────────────┐
-  │  @dry_exec.dry_run or Agent(task=...).run()  │
-  │  Async FFI dispatch (Python GIL released)    │
-  └──────────────┬───────────────────────────────┘
-                 │ PyO3 FFI
-                 ▼
-  Rust Control Plane (Linux & macOS Router)
-  ┌──────────────────────────────────────────────┐
-  │  Linux: Namespaces + Landlock + seccomp      │
-  │  macOS: Seatbelt MAC + APFS CoW clone        │
-  │  Transparent proxy for mock endpoints        │
-  │  System-One Decision Layer (O(1) in delta)   │
-  └──────────────┬───────────────────────────────┘
-                 │
-                 ▼
-         StateDelta { memory, fs, network, decision }
+  Applications: Python (@dry_run / Agent / MCP)  │  C / C++17 (libdryexec · dryexec.h)
+                        │ PyO3 FFI (GIL detached)│  C ABI (struct_size + explicit approval)
+                        └───────────┬────────────┴─────────────┘
+                                    ▼
+                        dry-exec-core (Shared Rust Engine)
+        ┌───────────────────────────┴───────────────────────────┐
+        ▼                                                       ▼
+  Linux Backend                                           macOS Backend
+  • Namespaces (PID, NET, MNT, IPC, UTS)                 • Apple Seatbelt (sandbox_init)
+  • Read-only host remount + sterile /proc (+ Landlock)  • APFS Copy-on-Write (clonefile)
+  • seccomp-BPF TRAP filter & /proc/[pid]/pagemap        • kqueue wait + loopback proxy
+        └───────────────────────────┬───────────────────────────┘
+                                    ▼
+             StateDelta { memory, fs, network, stdio, decision } + Journal
+```
+
+## Feature map & trial lifecycle
+
+| Feature | Entry point | Failure behavior | Verification |
+|---|---|---|---|
+| Decorator / Functional dry-run | `@dry_exec.dry_run`, `dry_exec.run` | Halts with `DecisionEscalationError`; `commit=True` requires `workspace_dir` | `tests/test_decision.py` |
+| Ephemeral isolated action | `DryExecClient.execute_ephemeral_action` | Fails closed on schema breach, unsupported security level, or seccomp trap | `tests/test_sdk.py`, `tests/test_real_execution.py`, `tests/test_macos_real_execution.py` |
+| Journaled workspace trials | `DryExecClient.trial`, `dryexec_trial_run` / `commit` / `rollback` | Rejects stale workspace conflicts; preserves `.dex_journal_*` for crash recovery | `tests/test_cross_language_parity.py`, `tests/c/test_libdryexec.c`, `trial_engine_tests.rs` |
+| Sandboxed MCP tools | `@sandboxed_mcp_tool`, `sandboxed_mcp_call` | Rejects non-literal arguments (`NonLiteralArgumentError`) and rolls back on escalation | `tests/test_trial_and_mcp.py`, `tests/test_release_regressions.py` |
+| Autonomous self-correcting loop | `Agent.run` | Re-prompts on schema/syscall bounds; raises on unrecoverable escalation or missing `openai` pkg | `tests/test_examples.py`, `tests/test_decision.py` |
+
+```mermaid
+stateDiagram-v2
+    [*] --> Running: start trial
+    Running --> Failed: timeout / isolation or runtime error
+    Running --> PendingReview: child exited + delta captured
+    PendingReview --> Committing: commit(Normal | ApproveEscalated)
+    PendingReview --> RolledBack: rollback / Drop
+    Committing --> Committed: journal cleaned
+    Committing --> RecoveryNeeded: commit or restore error (journal preserved)
+    RecoveryNeeded --> RolledBack: recover_workspace_journals
+    Committed --> RolledBack: no-op
 ```
 
 ---
@@ -271,12 +276,12 @@ asyncio.run(main())
 ## Features
 
 - **3-line agent loop**: Propose → dry-run → evaluate → self-correct → commit.
-- **`@dry_exec.dry_run` decorator**: Zero-boilerplate ephemeral execution for Python functions.
-- **Kernel-level Linux isolation**: Linux namespaces (PID, NET, MNT, IPC, UTS) with seccomp-BPF filtering.
+- **`@dry_exec.dry_run` decorator**: Ephemeral isolated execution for Python functions.
+- **Kernel-level Linux isolation**: Linux namespaces (PID, NET, MNT, IPC, UTS) with seccomp-BPF filtering and optional Landlock write containment.
 - **Native macOS support**: Kernel-level Seatbelt MAC sandboxing and APFS `clonefile` hardware CoW.
-- **$O(P_{\text{dirty}})$ state diffing**: Soft-dirty pagemap tracking with no application-level hashing overhead.
+- **$O(P_{\text{dirty}})$ state diffing**: Soft-dirty pagemap tracking with single-pass bounded byte-delta inspection.
 - **Transparent network proxy**: Schema-driven mock responses with zero external egress.
-- **Deterministic System-One decision engine**: $O(1)$ scalar projection routing safe actions to Auto-Commit in nanoseconds.
+- **Deterministic System-One decision engine**: $O(1)$ scalar projection routing safe actions with sub-millisecond evaluation.
 
 ### Optional local System-One scorer
 
@@ -357,7 +362,7 @@ To test the complete Linux kernel primitive suite inside Docker:
 
 ```bash
 ./docker/build.sh
-docker run --rm --privileged --cap-add=SYS_ADMIN --cap-add=SYS_PTRACE dry-exec-test-harness
+docker run --rm --privileged dry-exec-test-harness
 ```
 
 ---

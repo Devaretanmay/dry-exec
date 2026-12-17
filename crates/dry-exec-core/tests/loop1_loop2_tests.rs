@@ -1,4 +1,4 @@
-//! Containerized verification suite for Loop 1 and Loop 2 primitives.
+//! Containerized verification suite for Linux namespace/seccomp isolation and pagemap delta tracking.
 #![cfg(target_os = "linux")]
 
 use dry_exec_core::delta::{

@@ -106,29 +106,38 @@ async def test_macos_real_command_reports_filesystem_delta(tmp_path):
 
 
 @pytest.mark.asyncio
-async def test_macos_credential_paths_are_denied():
-    import os
+async def test_macos_credential_paths_are_denied(tmp_path):
+    from pathlib import Path
 
-    home = os.environ.get("HOME", "/tmp")
-    action = Action(
+    outside_target = tmp_path / "outside_write.txt"
+
+    home = str(Path.home())
+    read_action = Action(
         action_id="macos_secret_004",
         target_resource="shell_command",
         mutation_type="execute",
-        payload={"command": ["/bin/sh", "-c", f"ls {home}/.ssh 2>&1"]},
+        payload={"command": ["/bin/ls", f"{home}/.ssh"]},
     )
-    delta = await DryExecClient().execute_ephemeral_action(
+    read_delta = await DryExecClient().execute_ephemeral_action(
         Environment(name="macos-cred-deny", allowed_mutation_targets={"*"}),
-        action,
+        read_action,
     )
+    assert read_delta.exit_code != 0
+    assert b"Operation not permitted" in read_delta.stderr
 
-    # If ~/.ssh exists, reading is denied by Seatbelt (Operation not permitted)
-    if os.path.exists(f"{home}/.ssh"):
-        assert delta.exit_code != 0 or b"Operation not permitted" in delta.stdout
-        assert (
-            b"Operation not permitted" in delta.stdout
-            or b"denied" in delta.stdout
-            or delta.exit_code != 0
-        )
+    write_action = Action(
+        action_id="macos_write_deny_004",
+        target_resource="shell_command",
+        mutation_type="execute",
+        payload={"command": ["/bin/sh", "-c", f"printf leak > {outside_target}"]},
+    )
+    write_delta = await DryExecClient().execute_ephemeral_action(
+        Environment(name="macos-write-deny", allowed_mutation_targets={"*"}),
+        write_action,
+    )
+    assert write_delta.exit_code != 0
+    assert b"Operation not permitted" in write_delta.stderr
+    assert not outside_target.exists()
 
 
 @pytest.mark.asyncio

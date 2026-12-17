@@ -1,4 +1,4 @@
-"""Containerized verification suite for Loop 3 and Loop 4: Type-Safe Python SDK, FFI Bridge, & Proxy."""
+"""Containerized verification suite for the Python SDK, FFI Bridge, and Proxy."""
 
 # SYS_socket constant on Linux (x86_64: 41, aarch64: 198)
 import platform
@@ -127,7 +127,7 @@ async def test_assertion_c_syscall_violation_propagation():
     reason="Requires Linux seccomp and soft-dirty pagemap primitives",
 )
 async def test_assertion_d_network_interception():
-    """Assertion D (Loop 4): Outbound HTTP egress from the isolated network namespace reaches the
+    """Assertion D: Outbound HTTP egress from the isolated network namespace reaches the
     transparent proxy, which returns the schema-driven mock response and records the mutation.
     """
     mock_payload = '{"status": "success", "id": "mock_123"}'

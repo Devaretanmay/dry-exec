@@ -1,4 +1,4 @@
-"""Verification suite for Loop 7: Production-Ready Example Workflows."""
+"""Verification suite for production-ready example workflows."""
 
 import pytest
 

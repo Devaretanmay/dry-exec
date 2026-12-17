@@ -1,4 +1,4 @@
-"""Loop 15: real user-command execution inside the native Linux boundary."""
+"""Real command execution inside the native Linux isolation boundary."""
 
 import sys
 from pathlib import Path
@@ -14,16 +14,15 @@ pytestmark = pytest.mark.skipif(
 
 @pytest.mark.asyncio
 async def test_real_command_captures_output_and_filesystem_delta(tmp_path: Path):
-    host_path = Path("/tmp/dex_loop15_host_must_not_exist.txt")
-    host_path.unlink(missing_ok=True)
-    sandbox_path = "/tmp/dry_exec_ephemeral/dex_loop15_created.txt"
+    host_path = tmp_path / "host_must_not_exist.txt"
+    sandbox_path = "/tmp/dry_exec_ephemeral/created_in_sandbox.txt"
     env = Environment(
-        name="loop15_real_command",
+        name="real_command_capture",
         allowed_mutation_targets={"*"},
         allowed_filesystem_roots=["/tmp/dry_exec_ephemeral"],
     )
     action = Action(
-        action_id="loop15_command_001",
+        action_id="real_command_001",
         target_resource="shell_command",
         mutation_type="execute",
         payload={
@@ -41,23 +40,22 @@ async def test_real_command_captures_output_and_filesystem_delta(tmp_path: Path)
     assert delta.stderr == b""
     assert delta.exit_code == 0
     assert any(
-        mutation.path.endswith("dex_loop15_created.txt")
+        mutation.path.endswith("created_in_sandbox.txt")
         for mutation in delta.fs_mutations
     )
     assert not host_path.exists()
 
 
 @pytest.mark.asyncio
-async def test_real_command_cannot_write_outside_ephemeral_root():
-    host_path = Path("/tmp/dex_loop15_host_write_attempt.txt")
-    host_path.unlink(missing_ok=True)
+async def test_real_command_cannot_write_outside_ephemeral_root(tmp_path: Path):
+    host_path = tmp_path / "host_write_attempt.txt"
     env = Environment(
-        name="loop15_write_boundary",
+        name="real_write_boundary",
         allowed_mutation_targets={"*"},
         allowed_filesystem_roots=["/tmp/dry_exec_ephemeral"],
     )
     action = Action(
-        action_id="loop15_command_003",
+        action_id="real_command_003",
         target_resource="shell_command",
         mutation_type="execute",
         payload={"command": ["/bin/sh", "-c", f"printf leak > {host_path}"]},
@@ -71,9 +69,9 @@ async def test_real_command_cannot_write_outside_ephemeral_root():
 
 @pytest.mark.asyncio
 async def test_real_command_nonzero_exit_is_reported():
-    env = Environment(name="loop15_exit", allowed_mutation_targets={"*"})
+    env = Environment(name="real_exit", allowed_mutation_targets={"*"})
     action = Action(
-        action_id="loop15_command_002",
+        action_id="real_command_002",
         target_resource="shell_command",
         mutation_type="execute",
         payload={"command": ["/bin/sh", "-c", "printf failure >&2; exit 7"]},
@@ -88,7 +86,7 @@ async def test_real_command_nonzero_exit_is_reported():
 @pytest.mark.asyncio
 async def test_real_command_uses_transparent_proxy_environment():
     env = Environment(
-        name="loop16_proxy",
+        name="real_http_proxy",
         allowed_mutation_targets={"*"},
         allowed_api_endpoints={
             "GET http://httpbin.org/get": MockResponse(
@@ -97,7 +95,7 @@ async def test_real_command_uses_transparent_proxy_environment():
         },
     )
     action = Action(
-        action_id="loop16_proxy_001",
+        action_id="real_proxy_001",
         target_resource="shell_command",
         mutation_type="execute",
         payload={
@@ -120,7 +118,7 @@ async def test_real_command_uses_transparent_proxy_environment():
 @pytest.mark.asyncio
 async def test_real_command_https_proxy_returns_mock_payload():
     env = Environment(
-        name="loop20_https_proxy",
+        name="real_https_proxy",
         allowed_mutation_targets={"*"},
         allowed_api_endpoints={
             "GET https://httpbin.org/get": MockResponse(

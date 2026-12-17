@@ -365,7 +365,7 @@ fn reports_large_file_truncation_with_complete_digests_and_commits_full_bytes() 
 
 #[test]
 fn timeout_and_bounded_stdio_and_unsupported_limits_enforced() {
-    // 1. Timeout terminates tree cleanly
+    // Timeout terminates the child tree within bounded latency.
     let mut timeout_cfg = TrialConfig::new(
         None,
         vec![
@@ -384,7 +384,7 @@ fn timeout_and_bounded_stdio_and_unsupported_limits_enforced() {
         t0.elapsed()
     );
 
-    // 2. Bounded stdout marks truncation accurately
+    // Bounded stdout marks truncation accurately.
     let mut cap_cfg = TrialConfig::new(
         None,
         vec![
@@ -398,7 +398,7 @@ fn timeout_and_bounded_stdio_and_unsupported_limits_enforced() {
     assert_eq!(trial.delta().stdout.len(), 128);
     assert!(trial.delta().stdout_truncated);
 
-    // 3. Unsupported mandatory security level fails closed
+    // Unsupported mandatory security level fails closed.
     let mut microvm_cfg =
         TrialConfig::new(None, vec!["/bin/sh".into(), "-c".into(), "true".into()]);
     microvm_cfg.minimum_security_level = SecurityLevel::Microvm;
@@ -407,7 +407,7 @@ fn timeout_and_bounded_stdio_and_unsupported_limits_enforced() {
         Err(TrialError::IsolationSetup(_))
     ));
 
-    // 4. Snapshot check sanity on empty dir
+    // Empty directory snapshot capture succeeds cleanly.
     let d = tempdir().unwrap();
     assert!(FsSnapshot::capture(d.path()).is_ok());
 }

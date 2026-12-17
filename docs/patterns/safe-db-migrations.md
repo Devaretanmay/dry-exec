@@ -13,14 +13,12 @@ import asyncio
 from dry_exec import Action, DryExecClient, Environment
 
 async def run_trial():
-    # 1. Define the ephemeral environment boundary
     env = Environment(
         name="migration-review",
         allowed_mutation_targets={"schema", "migration_lock"},
         allowed_filesystem_roots=["/tmp/dry_exec_ephemeral"],
     )
 
-    # 2. Propose the migration action
     action = Action(
         action_id="add-index-v1",
         target_resource="schema",
@@ -28,13 +26,14 @@ async def run_trial():
         payload={"command": ["python3", "migrations/add_index.py"]},
     )
 
-    # 3. Execute in ephemeral kernel isolation
     delta = await DryExecClient().execute_ephemeral_action(env, action)
 
-    # 4. Inspect the execution receipt
     if delta.exit_code != 0:
-        raise RuntimeError(f"Migration trial failed: {delta.stderr.decode('utf-8')}")
+        raise RuntimeError(
+            f"Migration trial failed: {delta.stderr.decode('utf-8', errors='replace')}"
+        )
 
+    assert delta.decision is not None
     print(f"Decision: {delta.decision.choice} (Risk: {delta.decision.risk_score})")
     for mutation in delta.fs_mutations:
         print(f"Filesystem: {mutation.mutation_type} -> {mutation.path}")

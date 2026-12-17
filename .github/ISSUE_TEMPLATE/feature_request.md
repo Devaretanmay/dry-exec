@@ -15,10 +15,10 @@ A clear description of the new schema, syscall boundary, or FFI interface you pr
 
 **Deterministic Control Flow**
 Describe how the feature interacts with:
-1. Linux namespace isolation
-2. Ephemeral memory tracking ($O(P_{\text{dirty}})$ pagemap diffing)
+1. Linux namespace/Landlock/seccomp or macOS Seatbelt isolation
+2. Ephemeral state diffing (pagemap / APFS / filesystem capture)
 3. Transparent network interception
-4. StateDelta recording
+4. `StateDelta` recording and `DryexecTrial` lifecycle / C ABI compatibility
 
 **Alternative Solutions Explored**
 Describe any alternative architectural approaches or primitives considered.

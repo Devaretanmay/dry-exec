@@ -7,12 +7,12 @@ echo "================================================================="
 cargo test --workspace -- --nocapture
 
 echo "================================================================="
-echo " Phase 2: Building Python SDK & PyO3 FFI Extension (Loop 3)..."
+echo " Phase 2: Building Python SDK & PyO3 FFI Extension..."
 echo "================================================================="
 maturin develop
 
 echo "================================================================="
-echo " Phase 3: Running Python SDK Test Suite (Loop 3 Assertions)..."
+echo " Phase 3: Running Python SDK Test Suite..."
 echo "================================================================="
 pytest -v tests/test_sdk.py
 
@@ -22,12 +22,12 @@ echo "================================================================="
 pytest -v tests/test_real_execution.py
 
 echo "================================================================="
-echo " Phase 5: Running Production-Ready Examples (Loop 7)..."
+echo " Phase 5: Running Production-Ready Examples..."
 echo "================================================================="
 pytest -v tests/test_examples.py
 
 echo "================================================================="
-echo " Phase 6: Running System-One Decision Layer Suite (Loop 13)..."
+echo " Phase 6: Running System-One Decision Layer Suite..."
 echo "================================================================="
 pytest -v tests/test_decision.py
 

@@ -75,18 +75,33 @@ def test_typing_artifacts_present_and_stub_covers_ffi():
     missing = native_public - declared
     assert not missing, f"_dry_exec_ffi.pyi missing declarations: {sorted(missing)}"
 
+    import inspect
+
+    stub_funcs = {
+        node.name: [arg.arg for arg in node.args.args]
+        for node in stub_tree.body
+        if isinstance(node, ast.FunctionDef)
+    }
+    for fn_name, stub_params in stub_funcs.items():
+        fn_obj = getattr(_dry_exec_ffi, fn_name)
+        sig_params = list(inspect.signature(fn_obj).parameters)
+        msg = (
+            f"Signature mismatch for {fn_name}: stub={stub_params}, native={sig_params}"
+        )
+        assert sig_params == stub_params, msg
+
 
 def test_schemas_forbid_mutation_and_unknown_fields():
     """Boundary schemas must remain immutable and reject unexpected keys."""
     resp = MockResponse()
     with pytest.raises(ValidationError):
-        resp.status_code = 500  # type: ignore[misc]
+        resp.status_code = 500
     with pytest.raises(ValidationError):
         MockResponse(unexpected=True)  # type: ignore[call-arg]
 
     env = Environment()
     with pytest.raises(ValidationError):
-        env.name = "mutated"  # type: ignore[misc]
+        env.name = "mutated"
     with pytest.raises(ValidationError):
         Action(
             action_id="a1",
@@ -105,9 +120,19 @@ def test_schemas_forbid_mutation_and_unknown_fields():
 
 
 def test_no_dynamic_getattr_obfuscation_in_client():
-    """Control-flow helpers must use direct stdlib calls instead of string-built getattr."""
+    """Control-flow helpers must not construct obfuscated dynamic attribute names."""
     source = (PACKAGE_DIR / "client.py").read_text(encoding="utf-8")
-    assert '"".join(' not in source
+    tree = ast.parse(source)
+    for node in ast.walk(tree):
+        if (
+            isinstance(node, ast.Call)
+            and isinstance(node.func, ast.Name)
+            and node.func.id == "getattr"
+            and len(node.args) >= 2
+        ):
+            assert isinstance(node.args[1], ast.Constant) and isinstance(
+                node.args[1].value, str
+            ), "getattr in client.py must use an explicit string literal attribute name"
 
 
 def test_schema_and_model_field_bounds_enforced():

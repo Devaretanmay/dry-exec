@@ -59,7 +59,7 @@ def test_mcp_runner_handles_multiline_decorators(tmp_path):
 
 
 @pytest.mark.asyncio
-async def test_commit_cancellation_waits_for_workspace_writer(tmp_path):
+async def test_commit_cancellation_waits_for_workspace_writer(tmp_path, monkeypatch):
     workspace = tmp_path / "workspace"
     scratch = tmp_path / "scratch"
     workspace.mkdir()
@@ -85,7 +85,7 @@ async def test_commit_cancellation_waits_for_workspace_writer(tmp_path):
         assert release.wait(5)
         original(source, target)
 
-    trial._copy_file_durable = delayed_copy
+    monkeypatch.setattr(trial, "_copy_file_durable", delayed_copy)
     task = asyncio.create_task(trial.commit())
     try:
         assert await asyncio.to_thread(started.wait, 5)
@@ -103,8 +103,15 @@ async def test_commit_cancellation_waits_for_workspace_writer(tmp_path):
 
 @pytest.mark.asyncio
 async def test_mcp_rejects_unserializable_callable_without_noop_execution(tmp_path):
-    class NeverExecuteClient:
-        async def run_trial(self, **kwargs):
+    class NeverExecuteClient(DryExecClient):
+        async def run_trial(
+            self,
+            environment: Environment,
+            action: Action,
+            workspace_dir: str | None = None,
+            trigger_blocked_syscall: bool = False,
+            request_to_trigger: tuple[str, str, str] | None = None,
+        ) -> Trial:
             pytest.fail("an unserializable tool must fail before execution")
 
     with pytest.raises((TypeError, ValueError)):
@@ -125,6 +132,7 @@ async def test_trial_keeps_absolute_workspace_target_after_cwd_change(
         workspace_dir="workspace",
     )
     try:
+        assert trial._workspace_dir is not None
         assert Path(trial._workspace_dir).is_absolute()
     finally:
         await trial.rollback()
@@ -136,8 +144,15 @@ async def test_mcp_cleans_runner_when_boundary_fails(tmp_path, monkeypatch):
 
     monkeypatch.setattr(mcp.tempfile, "tempdir", str(tmp_path))
 
-    class FailingClient:
-        async def run_trial(self, **kwargs):
+    class FailingClient(DryExecClient):
+        async def run_trial(
+            self,
+            environment: Environment,
+            action: Action,
+            workspace_dir: str | None = None,
+            trigger_blocked_syscall: bool = False,
+            request_to_trigger: tuple[str, str, str] | None = None,
+        ) -> Trial:
             raise RuntimeError("boundary setup failed")
 
     def tool():
@@ -157,8 +172,23 @@ async def test_mcp_rolls_back_when_decision_escalates(tmp_path):
     ffi.delta_dict["decision"].update(noul_trigger="escalate", choice="blocked")
 
     class TrackingClient(DryExecClient):
-        async def run_trial(self, **kwargs):
-            self.last_trial = await super().run_trial(**kwargs)
+        last_trial: Trial
+
+        async def run_trial(
+            self,
+            environment: Environment,
+            action: Action,
+            workspace_dir: str | None = None,
+            trigger_blocked_syscall: bool = False,
+            request_to_trigger: tuple[str, str, str] | None = None,
+        ) -> Trial:
+            self.last_trial = await super().run_trial(
+                environment=environment,
+                action=action,
+                workspace_dir=workspace_dir,
+                trigger_blocked_syscall=trigger_blocked_syscall,
+                request_to_trigger=request_to_trigger,
+            )
             return self.last_trial
 
     client = TrackingClient(ffi_module=ffi)
@@ -171,7 +201,8 @@ async def test_mcp_rolls_back_when_decision_escalates(tmp_path):
             tool, client=client, workspace_dir=str(tmp_path), auto_commit=True
         )
     assert client.last_trial.is_rolled_back
-    assert not Path(client.last_trial._scratch_dir).exists()
+    assert client.last_trial.scratch_dir is not None
+    assert not Path(client.last_trial.scratch_dir).exists()
 
 
 @pytest.mark.asyncio
@@ -186,11 +217,29 @@ async def test_mcp_rejects_non_regular_result_files(tmp_path, kind):
     secret.write_text("must not be read")
 
     class MaliciousResultClient(DryExecClient):
-        async def run_trial(self, **kwargs):
-            self.last_trial = await super().run_trial(**kwargs)
-            script = Path(kwargs["action"].payload["command"][1]).read_text()
-            output_name = re.search(r"\.dex_mcp_out_[0-9a-f]+\.json", script).group()
-            output = Path(self.last_trial._scratch_dir) / output_name
+        last_trial: Trial
+
+        async def run_trial(
+            self,
+            environment: Environment,
+            action: Action,
+            workspace_dir: str | None = None,
+            trigger_blocked_syscall: bool = False,
+            request_to_trigger: tuple[str, str, str] | None = None,
+        ) -> Trial:
+            self.last_trial = await super().run_trial(
+                environment=environment,
+                action=action,
+                workspace_dir=workspace_dir,
+                trigger_blocked_syscall=trigger_blocked_syscall,
+                request_to_trigger=request_to_trigger,
+            )
+            script = Path(action.payload["command"][1]).read_text()
+            match = re.search(r"\.dex_mcp_out_[0-9a-f]+\.json", script)
+            assert match is not None
+            output_name = match.group()
+            assert self.last_trial.scratch_dir is not None
+            output = Path(self.last_trial.scratch_dir) / output_name
             if kind == "symlink":
                 output.symlink_to(secret)
             else:
@@ -205,7 +254,8 @@ async def test_mcp_rejects_non_regular_result_files(tmp_path, kind):
     with pytest.raises((OSError, ValueError)):
         await sandboxed_mcp_call(tool, client=client)
     assert client.last_trial.is_rolled_back
-    assert not Path(client.last_trial._scratch_dir).exists()
+    assert client.last_trial.scratch_dir is not None
+    assert not Path(client.last_trial.scratch_dir).exists()
     assert secret.read_text() == "must not be read"
 
 

@@ -1,4 +1,4 @@
-"""Verification suite for Loop 13: The System-One Decision Layer.
+"""Verification suite for the System-One Decision Layer.
 
 Covers the Python-side mapping and escalation routing, the CLI and autonomous execution loop
 gates, and end-to-end routing produced by the Rust decision layer across the FFI boundary.
@@ -263,6 +263,7 @@ def test_dry_run_decorator_halts_on_escalation(monkeypatch, tmp_path):
     forced_result = dry_exec.run(
         settle_balance, 100, commit=True, workspace_dir=str(workspace)
     )
+    assert forced_result.decision is not None
     assert forced_result.decision.noul_trigger is Noul.ESCALATE
 
 

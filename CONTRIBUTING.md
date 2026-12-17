@@ -53,12 +53,17 @@ To keep engineering precision high and avoid ambiguous abstractions, all code, d
 5. (Optional) Run the complete Linux container verification suite:
    ```bash
    ./docker/build.sh
-   docker run --rm --privileged --cap-add=SYS_ADMIN --cap-add=SYS_PTRACE dry-exec-test-harness
+   docker run --rm --privileged dry-exec-test-harness
+   ```
+
+6. (Optional) Install local pre-commit hooks:
+   ```bash
+   pre-commit install
    ```
 
 ## Pull request guidelines
 
-1. **Deterministic verification**: Every pull request must pass the automated CI workflows (`ci.yml`, `lint.yml`).
-2. **Zero in-memory state leaks**: All test cases mutating memory or disk must verify complete teardown after execution.
+1. **Deterministic verification**: Every pull request must pass the automated CI workflows (`ci.yml`, `lint.yml`), including strict C99/C++17 compilation and `cbindgen` header sync.
+2. **Clean test teardown**: All tests mutating disk, sockets, or memory must clean up temporary resources (`tempfile::tempdir`, `tmp_path`, or explicit directory teardown) with no hardcoded shared `/tmp` state.
 3. **Precision compliance**: Avoid vague non-technical abstractions; adhere strictly to kernel isolation and type-safe invariants.
 4. **Conventional commits**: Format commit messages cleanly (e.g., `feat: implement seccomp trap handler`, `refactor: simplify pagemap byte decoding`).

@@ -47,9 +47,29 @@ fn bench_decision_size_invariance(c: &mut Criterion) {
     group.finish();
 }
 
+fn bench_delta_summary_extraction(c: &mut Criterion) {
+    let page = PageMutation {
+        page_index: 0,
+        page_address: 0,
+        deltas: Vec::new(),
+    };
+    let delta = StateDelta {
+        memory_mutations: vec![page; HUNDRED_MEGABYTE_PAGES],
+        total_bytes_mutated: HUNDRED_MEGABYTE_PAGES * 4096,
+        ..Default::default()
+    };
+
+    let mut group = c.benchmark_group("delta_summary_from");
+    group.bench_function(BenchmarkId::new("from", "25600_pages"), |b| {
+        b.iter(|| DeltaSummary::from(black_box(&delta)));
+    });
+    group.finish();
+}
+
 criterion_group!(
     benches,
     bench_decision_evaluation,
-    bench_decision_size_invariance
+    bench_decision_size_invariance,
+    bench_delta_summary_extraction
 );
 criterion_main!(benches);
