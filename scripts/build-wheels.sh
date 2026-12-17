@@ -8,8 +8,9 @@ python_bin="${PYTHON_BIN:-python3}"
 cd "${repo_root}"
 mkdir -p "${output_dir}"
 
-if ! command -v maturin >/dev/null 2>&1; then
-  "${python_bin}" -m pip install maturin
+if ! "${python_bin}" -m maturin --version >/dev/null 2>&1; then
+  echo "ERROR: maturin is required in ${python_bin}. Install: ${python_bin} -m pip install 'maturin>=1.8,<2.0'"
+  exit 1
 fi
 
 maturin build --release --locked --interpreter "${python_bin}" --out "${output_dir}" "$@"

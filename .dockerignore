@@ -1,7 +1,15 @@
 .git
 target
 .pytest_cache
+.mypy_cache
+.ruff_cache
 __pycache__
 *.pyc
+*.egg-info
 .venv
 dist
+.env
+.env.*
+!.env.example
+.dex_journal_*
+.dex_stage_*

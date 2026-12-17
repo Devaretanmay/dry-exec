@@ -9,10 +9,13 @@ TARGET_DIR="${CARGO_TARGET_DIR:-$ROOT/target}"
 PROFILE="${DRYEXEC_PROFILE:-debug}"
 LIB_DIR="$TARGET_DIR/$PROFILE"
 
-if command -v cbindgen >/dev/null 2>&1; then
-    echo "==> Verifying include/dryexec.h matches cbindgen output..."
-    cbindgen --config crates/dry-exec-c/cbindgen.toml --crate dry-exec-c | diff -u include/dryexec.h -
+if ! command -v cbindgen >/dev/null 2>&1; then
+    echo "ERROR: cbindgen is required to verify include/dryexec.h drift. Install: cargo install --locked cbindgen"
+    exit 1
 fi
+
+echo "==> Verifying include/dryexec.h matches cbindgen output..."
+cbindgen --config crates/dry-exec-c/cbindgen.toml --crate dry-exec-c | diff -u include/dryexec.h -
 
 echo "==> Building dry-exec-c ($PROFILE)..."
 if [ "$PROFILE" = "release" ]; then
@@ -26,11 +29,11 @@ trap 'rm -rf "$TMP_OUT"' EXIT
 
 if [ "$OS" = "Darwin" ]; then
     SHARED_LIB="$LIB_DIR/libdryexec.dylib"
-    STATIC_LIBS="$LIB_DIR/libdryexec.a -framework Security -lpthread -ldl -lm"
+    STATIC_LIBS=("$LIB_DIR/libdryexec.a" -framework Security -lpthread -ldl -lm)
     RPATH_FLAG="-Wl,-rpath,$LIB_DIR"
 else
     SHARED_LIB="$LIB_DIR/libdryexec.so"
-    STATIC_LIBS="$LIB_DIR/libdryexec.a -lpthread -ldl -lm"
+    STATIC_LIBS=("$LIB_DIR/libdryexec.a" -lpthread -ldl -lm)
     RPATH_FLAG="-Wl,-rpath,$LIB_DIR"
 fi
 
@@ -41,9 +44,8 @@ cc -std=c99 -Wall -Wextra -Werror -pedantic -Iinclude \
 "$TMP_OUT/test_libdryexec_dyn"
 
 echo "==> Running C99 test suite (static link)..."
-# shellcheck disable=SC2086
 cc -std=c99 -Wall -Wextra -Werror -pedantic -Iinclude \
-    tests/c/test_libdryexec.c $STATIC_LIBS \
+    tests/c/test_libdryexec.c "${STATIC_LIBS[@]}" \
     -o "$TMP_OUT/test_libdryexec_stat"
 "$TMP_OUT/test_libdryexec_stat"
 

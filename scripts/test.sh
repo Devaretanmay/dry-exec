@@ -19,10 +19,13 @@ if [ -z "$PYTHON_BIN" ]; then
     fi
 fi
 
-if "$PYTHON_BIN" -m maturin --version >/dev/null 2>&1; then
-    echo "==> Building PyO3 extension via maturin develop..."
-    "$PYTHON_BIN" -m maturin develop
+if ! "$PYTHON_BIN" -m maturin --version >/dev/null 2>&1; then
+    echo "ERROR: maturin is required to build _dry_exec_ffi before pytest ($PYTHON_BIN -m pip install 'maturin>=1.8,<2.0')."
+    exit 1
 fi
+
+echo "==> Building PyO3 extension via maturin develop..."
+"$PYTHON_BIN" -m maturin develop
 
 echo "==> Running Python verification tests..."
 "$PYTHON_BIN" -m pytest tests/ -v

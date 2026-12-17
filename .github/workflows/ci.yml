@@ -35,6 +35,10 @@ jobs:
       - uses: actions/checkout@v7.0.1
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@stable
+      - name: Install cbindgen
+        uses: taiki-e/install-action@v2.91.3
+        with:
+          tool: cbindgen
       - name: Rust Cache
         uses: Swatinem/rust-cache@v2.9.3
       - name: Setup Python
@@ -48,7 +52,7 @@ jobs:
           python -m venv .venv
           source .venv/bin/activate
           python -m pip install --upgrade pip
-          python -m pip install "maturin>=1.8,<2.0" "pytest>=8.0" "pytest-asyncio>=0.24" "pydantic>=2.0"
+          python -m pip install "maturin>=1.8,<2.0" "pytest>=8.0,<9.0" "pytest-asyncio>=0.24,<1.0" "pydantic>=2.0,<3.0"
           maturin develop
       - name: macOS Native Execution Tests
         run: |
@@ -64,6 +68,10 @@ jobs:
       - uses: actions/checkout@v7.0.1
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@stable
+      - name: Install cbindgen
+        uses: taiki-e/install-action@v2.91.3
+        with:
+          tool: cbindgen
       - name: Rust Cache
         uses: Swatinem/rust-cache@v2.9.3
       - name: Setup Python
@@ -75,7 +83,7 @@ jobs:
           python -m venv .venv
           source .venv/bin/activate
           python -m pip install --upgrade pip
-          python -m pip install "maturin>=1.8,<2.0" "pytest>=8.0" "pytest-asyncio>=0.24" "pydantic>=2.0"
+          python -m pip install "maturin>=1.8,<2.0" "pytest>=8.0,<9.0" "pytest-asyncio>=0.24,<1.0" "pydantic>=2.0,<3.0"
       - name: Execute Full Ephemeral Verification Suite
         run: |
           sudo env \
@@ -86,3 +94,11 @@ jobs:
             "RUSTUP_HOME=${RUSTUP_HOME:-$HOME/.rustup}" \
             ./tests/container/run_suite_inside_container.sh
           sudo chown -R "$(id -u):$(id -g)" "${CARGO_HOME:-$HOME/.cargo}" target .venv 2>/dev/null || true
+
+  docker-harness-build:
+    name: Docker CI Image Build Check
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7.0.1
+      - name: Verify docker/Dockerfile.ci builds cleanly
+        run: ./docker/build.sh

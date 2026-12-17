@@ -1,3 +1,5 @@
+# pyo3's extension-module feature defers Python C-API symbol resolution to the host interpreter
+# at dlopen time; without dynamic_lookup, Darwin cdylib and unit-test links reject undefined Py_*.
 [target.aarch64-apple-darwin]
 rustflags = ["-C", "link-arg=-undefined", "-C", "link-arg=dynamic_lookup"]
 

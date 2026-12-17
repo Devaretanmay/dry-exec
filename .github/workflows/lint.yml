@@ -9,7 +9,7 @@ on:
 
 jobs:
   python-lint:
-    name: Python Linting (ruff & black)
+    name: Python Lint & Type Check (ruff, black, mypy)
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7.0.1
@@ -17,7 +17,7 @@ jobs:
         with:
           python-version: "3.12"
       - name: Install Linting Tools
-        run: pip install --no-cache-dir "ruff==0.16.8" "black==26.5.1" "mypy>=1.14" "pydantic>=2.0"
+        run: pip install --no-cache-dir "ruff==0.16.8" "black==26.5.1" "mypy>=1.14,<2.0" "pydantic>=2.0,<3.0" "pytest>=8.0,<9.0"
       - name: Check Ruff Formatting and Lint
         run: |
           ruff check .
@@ -28,7 +28,7 @@ jobs:
         run: mypy
 
   rust-lint:
-    name: Rust Linting (fmt & clippy)
+    name: Rust & Shell Linting (fmt, clippy, laya, shellcheck)
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7.0.1
@@ -43,7 +43,23 @@ jobs:
           tool: cbindgen
       - name: Check Rust Formatting
         run: cargo fmt --all -- --check
-      - name: Run Clippy
-        run: cargo clippy --workspace --tests --target x86_64-unknown-linux-gnu -- -D warnings
+      - name: Run Clippy (Linux Target)
+        run: cargo clippy --workspace --all-targets --target x86_64-unknown-linux-gnu -- -D warnings
+      - name: Run Clippy (laya Feature)
+        run: cargo clippy -p dry-exec-core --features laya --target x86_64-unknown-linux-gnu -- -D warnings
+      - name: Run ShellCheck
+        run: shellcheck scripts/*.sh docker/build.sh tests/container/run_suite_inside_container.sh
       - name: Run Repository Lint Gate
         run: ./scripts/lint.sh
+
+  macos-lint:
+    name: Rust Clippy (macOS Target)
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v7.0.1
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+      - name: Run Clippy (macOS Target)
+        run: cargo clippy --workspace --all-targets -- -D warnings
