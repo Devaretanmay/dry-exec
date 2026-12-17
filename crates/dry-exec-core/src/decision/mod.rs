@@ -13,7 +13,6 @@ pub mod primitives;
 pub use environment::{DeltaSummary, Environment};
 #[cfg(feature = "laya")]
 pub use laya_scorer::LayaScorer;
-pub use laya_scorer::NeuralScoringStrategy;
 pub use primitives::{Choice, DecisionReceipt, Noul, Score};
 
 /// Calibrated weighting of the mutation-volume term of the risk score.
@@ -110,6 +109,9 @@ pub fn evaluate(summary: &DeltaSummary, environment: &Environment) -> DecisionRe
     }
 }
 
+/// Callback returning an optional risk probability in `[0.0, 1.0]` for `(task, semantic_summary)`.
+pub type NeuralScorer<'a> = &'a dyn Fn(&str, &str) -> Option<f32>;
+
 /// Evaluates an allowed delta with an optional local neural scorer.
 ///
 /// Deterministic refusals never invoke the scorer. If a scorer is present, its calibrated risk
@@ -117,7 +119,7 @@ pub fn evaluate(summary: &DeltaSummary, environment: &Environment) -> DecisionRe
 pub fn evaluate_with_neural(
     summary: &DeltaSummary,
     environment: &Environment,
-    scorer: Option<&dyn NeuralScoringStrategy>,
+    scorer: Option<NeuralScorer<'_>>,
     task: &str,
     semantic_summary: &str,
 ) -> DecisionReceipt {
@@ -130,7 +132,7 @@ pub fn evaluate_with_neural(
         return deterministic;
     };
 
-    let Some(raw_neural) = scorer.score(task, semantic_summary) else {
+    let Some(raw_neural) = scorer(task, semantic_summary) else {
         return deterministic;
     };
 
@@ -171,18 +173,6 @@ mod tests {
     use crate::delta::{PageMutation, StateDelta};
     use std::cell::Cell;
     use std::time::{Duration, Instant};
-
-    struct FixedScorer {
-        value: Option<f32>,
-        calls: Cell<usize>,
-    }
-
-    impl NeuralScoringStrategy for FixedScorer {
-        fn score(&self, _task: &str, _semantic_summary: &str) -> Option<f32> {
-            self.calls.set(self.calls.get() + 1);
-            self.value
-        }
-    }
 
     #[test]
     fn failed_commands_never_route_to_auto_commit() {
@@ -360,9 +350,10 @@ mod tests {
 
     #[test]
     fn test_hybrid_path_short_circuits_deterministic_refusal() {
-        let scorer = FixedScorer {
-            value: Some(1.0),
-            calls: Cell::new(0),
+        let calls = Cell::new(0);
+        let scorer = |_task: &str, _summary: &str| {
+            calls.set(calls.get() + 1);
+            Some(1.0)
         };
         let receipt = evaluate_with_neural(
             &DeltaSummary {
@@ -376,14 +367,15 @@ mod tests {
         );
 
         assert_eq!(receipt.choice, Choice::Blocked);
-        assert_eq!(scorer.calls.get(), 0);
+        assert_eq!(calls.get(), 0);
     }
 
     #[test]
     fn test_hybrid_path_blends_deterministic_and_local_scores() {
-        let scorer = FixedScorer {
-            value: Some(1.0),
-            calls: Cell::new(0),
+        let calls = Cell::new(0);
+        let scorer = |_task: &str, _summary: &str| {
+            calls.set(calls.get() + 1);
+            Some(1.0)
         };
         let receipt = evaluate_with_neural(
             &DeltaSummary::default(),
@@ -396,14 +388,15 @@ mod tests {
         assert_eq!(receipt.choice, Choice::Allowed);
         assert_eq!(receipt.noul_trigger, Noul::Escalate);
         assert!((receipt.risk_score.value() - 0.6).abs() < f32::EPSILON);
-        assert_eq!(scorer.calls.get(), 1);
+        assert_eq!(calls.get(), 1);
     }
 
     #[test]
     fn test_hybrid_path_retains_deterministic_score_when_scorer_returns_none() {
-        let scorer = FixedScorer {
-            value: None,
-            calls: Cell::new(0),
+        let calls = Cell::new(0);
+        let scorer = |_task: &str, _summary: &str| {
+            calls.set(calls.get() + 1);
+            None
         };
         let summary = DeltaSummary {
             network_calls: 16,
@@ -417,7 +410,7 @@ mod tests {
         assert_eq!(receipt.choice, Choice::Allowed);
         assert_eq!(receipt.noul_trigger, Noul::Escalate);
         assert!((receipt.risk_score.value() - 0.5).abs() < f32::EPSILON);
-        assert_eq!(scorer.calls.get(), 1);
+        assert_eq!(calls.get(), 1);
     }
 
     #[test]

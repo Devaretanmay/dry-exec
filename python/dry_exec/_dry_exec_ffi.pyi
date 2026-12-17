@@ -4,7 +4,6 @@ from collections.abc import Sequence
 from typing import TypedDict
 
 MockEndpointTuple = tuple[str, str, int, dict[str, str], bytes, int, int]
-LegacyMockEndpointTuple = tuple[str, str, int, dict[str, str], bytes]
 
 class RawByteDeltaDict(TypedDict):
     offset: int
@@ -87,7 +86,7 @@ def execute_isolated_action(
     memory_size: int,
     tmpfs_path: str,
     trigger_blocked_syscall: bool,
-    mock_endpoints: Sequence[MockEndpointTuple | LegacyMockEndpointTuple] | None = None,
+    mock_endpoints: Sequence[MockEndpointTuple] | None = None,
     request_to_trigger: tuple[str, str, str] | None = None,
     decision_thresholds: tuple[int, int, float] | None = None,
     command: list[str] | None = None,
@@ -98,7 +97,7 @@ def execute_isolated_action(
 def run_native_trial(
     action_json: str,
     memory_size: int,
-    mock_endpoints: Sequence[MockEndpointTuple | LegacyMockEndpointTuple] | None = None,
+    mock_endpoints: Sequence[MockEndpointTuple] | None = None,
     decision_thresholds: tuple[int, int, float] | None = None,
     command: list[str] | None = None,
     allowed_targets: list[str] | None = None,

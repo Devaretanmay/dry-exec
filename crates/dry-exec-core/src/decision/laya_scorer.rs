@@ -3,15 +3,8 @@
 //! This module never downloads weights. Callers provide a local checkpoint directory. Loading
 //! failure belongs to the caller, which can pass `None` to retain deterministic scoring.
 
-/// Strategy boundary used by the hybrid decision layer.
-pub trait NeuralScoringStrategy {
-    /// Return calibrated high-risk probability in `[0.0, 1.0]`, or `None` when inference fails.
-    fn score(&self, task: &str, semantic_summary: &str) -> Option<f32>;
-}
-
 #[cfg(feature = "laya")]
 mod local {
-    use super::NeuralScoringStrategy;
     use laya::Agent;
     use serde_json::json;
     use std::path::Path;
@@ -28,10 +21,9 @@ mod local {
                 agent: Agent::from_dir(model_dir)?,
             })
         }
-    }
 
-    impl NeuralScoringStrategy for LayaScorer {
-        fn score(&self, task: &str, semantic_summary: &str) -> Option<f32> {
+        /// Return calibrated high-risk probability in `[0.0, 1.0]`, or `None` when inference fails.
+        pub fn score(&self, task: &str, semantic_summary: &str) -> Option<f32> {
             let state = json!({ "task": task, "proposed_action": semantic_summary });
             let questions = json!({
                 "high_risk": {

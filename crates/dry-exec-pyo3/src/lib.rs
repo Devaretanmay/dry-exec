@@ -147,25 +147,15 @@ impl PyNativeTrial {
     }
 }
 
-/// Execute an isolated workspace trial using the shared `dry_exec_core::trial` engine.
-#[pyfunction]
-#[pyo3(signature = (action_json, memory_size, mock_endpoints=None, decision_thresholds=None, command=None, allowed_targets=None, workspace_dir=None, rootless=false))]
-#[allow(clippy::too_many_arguments)]
-fn run_native_trial(
+fn run_core_trial(
     py: Python<'_>,
-    action_json: String,
     memory_size: usize,
-    mock_endpoints: Option<Vec<PyMockEndpoint>>,
+    mock_endpoints: Option<Vec<PyMockEndpointTuple>>,
     decision_thresholds: Option<(usize, usize, f32)>,
-    command: Option<Vec<String>>,
-    allowed_targets: Option<Vec<String>>,
-    workspace_dir: Option<String>,
+    argv: Vec<String>,
+    workspace_dir: Option<PathBuf>,
     rootless: bool,
-) -> PyResult<(Py<PyAny>, PyNativeTrial)> {
-    validate_action_json(py, &action_json, allowed_targets.as_deref())?;
-    let argv = command.filter(|vec| !vec.is_empty()).ok_or_else(|| {
-        SchemaViolationError::new_err("run_native_trial requires a non-empty command vector")
-    })?;
+) -> PyResult<dry_exec_core::trial::TrialHandle> {
     #[cfg(target_os = "macos")]
     if rootless {
         return Err(IsolationSetupError::new_err(
@@ -175,7 +165,7 @@ fn run_native_trial(
     let (extra_read_paths, extra_exec_paths) =
         detect_python_runtime_paths(py, Some(argv.as_slice()))?;
 
-    let mut cfg = dry_exec_core::trial::TrialConfig::new(workspace_dir.map(PathBuf::from), argv);
+    let mut cfg = dry_exec_core::trial::TrialConfig::new(workspace_dir, argv);
     cfg.mock_endpoints = mock_endpoints.map(build_network_schema);
     if let Some((max_bytes, max_net, threshold)) = decision_thresholds {
         cfg.max_mutated_bytes = max_bytes;
@@ -187,19 +177,47 @@ fn run_native_trial(
     cfg.extra_exec_paths = extra_exec_paths;
     cfg.limits.tracked_memory_bytes = memory_size;
 
-    let res = py.detach(move || dry_exec_core::trial::run_workspace_trial(&cfg));
-    match res {
-        Ok(handle) => {
-            let dict = delta_to_pydict(py, handle.delta().clone(), decision_thresholds)?;
-            Ok((
-                dict,
-                PyNativeTrial {
-                    handle: Arc::new(handle),
-                },
-            ))
-        }
+    match py.detach(move || dry_exec_core::trial::run_workspace_trial(&cfg)) {
+        Ok(handle) => Ok(handle),
         Err(err) => Err(map_trial_error(py, err)?),
     }
+}
+
+/// Execute an isolated workspace trial using the shared `dry_exec_core::trial` engine.
+#[allow(clippy::too_many_arguments)]
+#[pyfunction]
+#[pyo3(signature = (action_json, memory_size, mock_endpoints=None, decision_thresholds=None, command=None, allowed_targets=None, workspace_dir=None, rootless=false))]
+fn run_native_trial(
+    py: Python<'_>,
+    action_json: String,
+    memory_size: usize,
+    mock_endpoints: Option<Vec<PyMockEndpointTuple>>,
+    decision_thresholds: Option<(usize, usize, f32)>,
+    command: Option<Vec<String>>,
+    allowed_targets: Option<Vec<String>>,
+    workspace_dir: Option<String>,
+    rootless: bool,
+) -> PyResult<(Py<PyAny>, PyNativeTrial)> {
+    validate_action_json(py, &action_json, allowed_targets.as_deref())?;
+    let argv = command.filter(|vec| !vec.is_empty()).ok_or_else(|| {
+        SchemaViolationError::new_err("run_native_trial requires a non-empty command vector")
+    })?;
+    let handle = run_core_trial(
+        py,
+        memory_size,
+        mock_endpoints,
+        decision_thresholds,
+        argv,
+        workspace_dir.map(PathBuf::from),
+        rootless,
+    )?;
+    let dict = delta_to_pydict(py, handle.delta().clone(), decision_thresholds)?;
+    Ok((
+        dict,
+        PyNativeTrial {
+            handle: Arc::new(handle),
+        },
+    ))
 }
 
 /// Recover interrupted transaction journals inside `workspace_dir`.
@@ -209,70 +227,33 @@ fn recover_workspace_journals(workspace_dir: &str) -> PyResult<usize> {
         .map_err(pyo3::exceptions::PyRuntimeError::new_err)
 }
 
-/// Schema-driven mock endpoint parsed from 5-tuple or 7-tuple (with latency_ms, jitter_ms).
-struct PyMockEndpoint {
-    method: String,
-    path: String,
-    status_code: u16,
-    headers: HashMap<String, String>,
-    body: Vec<u8>,
-    latency_ms: u64,
-    jitter_ms: u64,
-}
+/// Schema-driven mock endpoint tuple: (method, path, status, headers, body, latency_ms, jitter_ms).
+type PyMockEndpointTuple = (
+    String,
+    String,
+    u16,
+    HashMap<String, String>,
+    Vec<u8>,
+    u64,
+    u64,
+);
 
-impl<'a, 'py> FromPyObject<'a, 'py> for PyMockEndpoint {
-    type Error = PyErr;
+fn build_network_schema(
+    endpoints: Vec<PyMockEndpointTuple>,
+) -> dry_exec_core::delta::NetworkMockSchema {
+    use dry_exec_core::delta::{MockResponse, NetworkMockSchema};
 
-    fn extract(ob: Borrowed<'a, 'py, PyAny>) -> PyResult<Self> {
-        if let Ok((method, path, status_code, headers, body, latency_ms, jitter_ms)) = ob
-            .extract::<(
-                String,
-                String,
-                u16,
-                HashMap<String, String>,
-                Vec<u8>,
-                u64,
-                u64,
-            )>()
-        {
-            return Ok(Self {
-                method,
-                path,
+    let mut schema = NetworkMockSchema::new();
+    for (method, path, status_code, headers, body, latency_ms, jitter_ms) in endpoints {
+        schema.register_endpoint(
+            method,
+            path,
+            MockResponse {
                 status_code,
                 headers,
                 body,
                 latency_ms,
                 jitter_ms,
-            });
-        }
-        let (method, path, status_code, headers, body) =
-            ob.extract::<(String, String, u16, HashMap<String, String>, Vec<u8>)>()?;
-        Ok(Self {
-            method,
-            path,
-            status_code,
-            headers,
-            body,
-            latency_ms: 0,
-            jitter_ms: 0,
-        })
-    }
-}
-
-fn build_network_schema(endpoints: Vec<PyMockEndpoint>) -> dry_exec_core::delta::NetworkMockSchema {
-    use dry_exec_core::delta::{MockResponse, NetworkMockSchema};
-
-    let mut schema = NetworkMockSchema::new();
-    for endpoint in endpoints {
-        schema.register_endpoint(
-            endpoint.method,
-            endpoint.path,
-            MockResponse {
-                status_code: endpoint.status_code,
-                headers: endpoint.headers,
-                body: endpoint.body,
-                latency_ms: endpoint.latency_ms,
-                jitter_ms: endpoint.jitter_ms,
             },
         );
     }
@@ -409,7 +390,7 @@ fn execute_isolated_action(
     memory_size: usize,
     tmpfs_path: String,
     trigger_blocked_syscall: bool,
-    mock_endpoints: Option<Vec<PyMockEndpoint>>,
+    mock_endpoints: Option<Vec<PyMockEndpointTuple>>,
     request_to_trigger: Option<(String, String, String)>,
     decision_thresholds: Option<(usize, usize, f32)>,
     command: Option<Vec<String>>,
@@ -424,6 +405,24 @@ fn execute_isolated_action(
     use dry_exec_core::delta::{NetworkBoundary, TransparentProxy};
 
     validate_action_json(py, &action_json, allowed_targets.as_deref())?;
+    if !trigger_blocked_syscall
+        && request_to_trigger.is_none()
+        && let Some(workspace) = workspace_root.as_ref()
+        && let Some(argv) = command.as_ref().filter(|vec| !vec.is_empty())
+    {
+        let handle = run_core_trial(
+            py,
+            memory_size,
+            mock_endpoints,
+            decision_thresholds,
+            argv.clone(),
+            Some(PathBuf::from(workspace)),
+            rootless,
+        )?;
+        let delta = handle.delta().clone();
+        let _ = handle.rollback();
+        return delta_to_pydict(py, delta, decision_thresholds);
+    }
     #[cfg(target_os = "macos")]
     {
         let _ = memory_size;
@@ -1074,15 +1073,15 @@ mod tests {
 
     #[test]
     fn build_network_schema_preserves_routes_and_allowlists() {
-        let ep = PyMockEndpoint {
-            method: "post".to_string(),
-            path: "https://api.example.com/v1/items".to_string(),
-            status_code: 201,
-            headers: HashMap::from([("X-Mock".to_string(), "yes".to_string())]),
-            body: b"{}".to_vec(),
-            latency_ms: 10,
-            jitter_ms: 2,
-        };
+        let ep: PyMockEndpointTuple = (
+            "post".to_string(),
+            "https://api.example.com/v1/items".to_string(),
+            201,
+            HashMap::from([("X-Mock".to_string(), "yes".to_string())]),
+            b"{}".to_vec(),
+            10,
+            2,
+        );
         let schema = build_network_schema(vec![ep]);
         assert!(schema.allows_host("api.example.com"));
         assert!(!schema.allows_host("other.example.com"));

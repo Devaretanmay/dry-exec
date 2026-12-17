@@ -51,57 +51,70 @@ pub fn clone_directory(src: &Path, dst: &Path) -> Result<(), DeltaError> {
     crate::delta::macos_fs::apfs_clone_directory(src, dst)
 }
 
+#[cfg(target_os = "linux")]
+fn clone_file_fast(src: &Path, dst: &Path, mode: u32) -> std::io::Result<()> {
+    use std::fs::File;
+    use std::io;
+    use std::os::unix::fs::OpenOptionsExt;
+    use std::os::unix::io::AsRawFd;
+
+    const FICLONE: libc::c_ulong = 0x4004_9409;
+    let mut source = File::open(src)?;
+    let mut target = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(mode & 0o7777)
+        .open(dst)?;
+    // SAFETY: `FICLONE` operates on two open file descriptors; failure falls back cleanly to `io::copy`.
+    let reflinked = unsafe { libc::ioctl(target.as_raw_fd(), FICLONE, source.as_raw_fd()) } == 0;
+    if !reflinked {
+        io::copy(&mut source, &mut target)?;
+    }
+    Ok(())
+}
+
+#[cfg(target_os = "macos")]
+fn clone_file_fast(src: &Path, dst: &Path, _mode: u32) -> std::io::Result<()> {
+    if !crate::delta::macos_fs::clonefile_path(src, dst) {
+        std::fs::copy(src, dst)?;
+    }
+    Ok(())
+}
+
+#[cfg(unix)]
+pub(super) fn clone_tree(src: &Path, dst: &Path) -> Result<(), DeltaError> {
+    use std::fs;
+    use std::os::unix::fs::{MetadataExt, PermissionsExt};
+
+    let metadata = fs::symlink_metadata(src)?;
+    let file_type = metadata.file_type();
+
+    if file_type.is_symlink() {
+        std::os::unix::fs::symlink(fs::read_link(src)?, dst)?;
+    } else if file_type.is_dir() {
+        fs::create_dir_all(dst)?;
+        for entry in fs::read_dir(src)? {
+            let entry = entry?;
+            clone_tree(&entry.path(), &dst.join(entry.file_name()))?;
+        }
+        fs::set_permissions(dst, fs::Permissions::from_mode(metadata.mode() & 0o7777))?;
+    } else if file_type.is_file() {
+        clone_file_fast(src, dst, metadata.mode())?;
+    } else {
+        return Err(DeltaError::ClonefileError(format!(
+            "Unsupported workspace inode: {}",
+            src.display()
+        )));
+    }
+
+    Ok(())
+}
+
 /// Clone each entry recursively on Linux using `FICLONE` reflinks for regular files and
 /// falling back to a full copy when the underlying filesystem lacks reflink support.
 #[cfg(target_os = "linux")]
 pub fn clone_directory(src: &Path, dst: &Path) -> Result<(), DeltaError> {
-    use std::fs::{self, File, OpenOptions};
-    use std::io;
-    use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
-    use std::os::unix::io::AsRawFd;
-
-    const FICLONE: libc::c_ulong = 0x4004_9409;
-
-    fn clone_file(src: &Path, dst: &Path, mode: u32) -> io::Result<()> {
-        let mut source = File::open(src)?;
-        let mut target = OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .mode(mode & 0o7777)
-            .open(dst)?;
-        // SAFETY: `FICLONE` operates on two open file descriptors; failure falls back cleanly to `io::copy`.
-        let reflinked =
-            unsafe { libc::ioctl(target.as_raw_fd(), FICLONE, source.as_raw_fd()) } == 0;
-        if !reflinked {
-            io::copy(&mut source, &mut target)?;
-        }
-        Ok(())
-    }
-
-    fn clone_tree(src: &Path, dst: &Path) -> Result<(), DeltaError> {
-        let metadata = fs::symlink_metadata(src)?;
-        let file_type = metadata.file_type();
-
-        if file_type.is_symlink() {
-            std::os::unix::fs::symlink(fs::read_link(src)?, dst)?;
-        } else if file_type.is_dir() {
-            fs::create_dir(dst)?;
-            for entry in fs::read_dir(src)? {
-                let entry = entry?;
-                clone_tree(&entry.path(), &dst.join(entry.file_name()))?;
-            }
-            fs::set_permissions(dst, fs::Permissions::from_mode(metadata.mode() & 0o7777))?;
-        } else if file_type.is_file() {
-            clone_file(src, dst, metadata.mode())?;
-        } else {
-            return Err(DeltaError::ClonefileError(format!(
-                "Unsupported workspace inode: {}",
-                src.display()
-            )));
-        }
-
-        Ok(())
-    }
+    use std::fs;
 
     if fs::symlink_metadata(src).is_err() {
         std::fs::create_dir_all(dst).map_err(DeltaError::IoError)?;

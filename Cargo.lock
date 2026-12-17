@@ -609,13 +609,13 @@ name = "dry-exec-core"
 version = "0.1.0"
 dependencies = [
  "anyhow",
- "bitflags",
  "criterion",
  "laya-rs",
  "libc",
  "nix",
  "proptest",
  "rcgen",
+ "ring",
  "rustls",
  "serde_json",
  "tempfile",

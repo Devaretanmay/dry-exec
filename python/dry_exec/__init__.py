@@ -17,7 +17,7 @@ from dry_exec._callable import (
 from dry_exec._callable import (
     exec_coro_safely as _exec_coro_safely,
 )
-from dry_exec.agent import Agent, AgentExecutionResult, DryExecAgent
+from dry_exec.agent import Agent, AgentExecutionResult
 from dry_exec.client import DryExecClient, Trial
 from dry_exec.decision import (
     enforce_escalation,
@@ -321,7 +321,6 @@ __all__ = [
     "Choice",
     "DecisionEscalationError",
     "DecisionReceipt",
-    "DryExecAgent",
     "DryExecClient",
     "DryExecError",
     "Environment",

@@ -1,8 +1,8 @@
 //! Linux namespace isolation primitives.
 
 use crate::error::IsolationError;
-use bitflags::bitflags;
 use nix::sched::{CloneFlags, unshare};
+use std::ops::{BitOr, BitOrAssign};
 use std::os::unix::io::{AsRawFd, FromRawFd, OwnedFd};
 
 /// `struct ifreq` is 40 bytes on 64-bit Linux: a 16-byte interface name plus a 24-byte union.
@@ -61,28 +61,44 @@ pub fn bring_loopback_up() -> Result<(), IsolationError> {
     Ok(())
 }
 
-bitflags! {
-    /// Linux namespace isolation boundary flags.
-    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-    pub struct NamespaceFlags: u32 {
-        /// Isolate process IDs; ephemeral child becomes PID 1.
-        const PID = libc::CLONE_NEWPID as u32;
+/// Linux namespace isolation boundary flags.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct NamespaceFlags(u32);
 
-        /// Isolate network stack; prevents external network communication.
-        const NET = libc::CLONE_NEWNET as u32;
+impl NamespaceFlags {
+    /// Isolate process IDs; ephemeral child becomes PID 1.
+    pub const PID: Self = Self(libc::CLONE_NEWPID as u32);
+    /// Isolate network stack; prevents external network communication.
+    pub const NET: Self = Self(libc::CLONE_NEWNET as u32);
+    /// Isolate mount table; changes to mounts do not propagate to host.
+    pub const MOUNT: Self = Self(libc::CLONE_NEWNS as u32);
+    /// Isolate System V IPC and POSIX message queues.
+    pub const IPC: Self = Self(libc::CLONE_NEWIPC as u32);
+    /// Isolate hostname and domain name identifiers.
+    pub const UTS: Self = Self(libc::CLONE_NEWUTS as u32);
+    /// Isolate user and group identifiers for rootless namespace capabilities.
+    pub const USER: Self = Self(libc::CLONE_NEWUSER as u32);
 
-        /// Isolate mount table; changes to mounts do not propagate to host.
-        const MOUNT = libc::CLONE_NEWNS as u32;
+    pub const fn contains(self, other: Self) -> bool {
+        (self.0 & other.0) == other.0
+    }
 
-        /// Isolate System V IPC and POSIX message queues.
-        const IPC = libc::CLONE_NEWIPC as u32;
+    pub fn remove(&mut self, other: Self) {
+        self.0 &= !other.0;
+    }
+}
 
-        /// Isolate hostname and domain name identifiers.
-        const UTS = libc::CLONE_NEWUTS as u32;
+impl BitOr for NamespaceFlags {
+    type Output = Self;
 
-        /// Isolate user and group identifiers, granting namespace-local capabilities without
-        /// requiring host `CAP_SYS_ADMIN`.
-        const USER = libc::CLONE_NEWUSER as u32;
+    fn bitor(self, rhs: Self) -> Self {
+        Self(self.0 | rhs.0)
+    }
+}
+
+impl BitOrAssign for NamespaceFlags {
+    fn bitor_assign(&mut self, rhs: Self) {
+        self.0 |= rhs.0;
     }
 }
 

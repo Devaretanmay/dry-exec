@@ -14,6 +14,18 @@ unsafe extern "C" {
 
 pub const CLONE_NOFOLLOW: u32 = 0x0001;
 
+pub(super) fn clonefile_path(src: &Path, dst: &Path) -> bool {
+    let Ok(c_src) = CString::new(src.as_os_str().as_bytes()) else {
+        return false;
+    };
+    let Ok(c_dst) = CString::new(dst.as_os_str().as_bytes()) else {
+        return false;
+    };
+    // SAFETY: `c_src` and `c_dst` are valid NUL-terminated paths and `CLONE_NOFOLLOW` prevents
+    // following a terminal symlink.
+    unsafe { clonefile(c_src.as_ptr(), c_dst.as_ptr(), CLONE_NOFOLLOW) == 0 }
+}
+
 /// Instantly snapshots a target directory into an ephemeral scratch path via APFS clonefile.
 pub fn apfs_clone_directory(src: &Path, dst: &Path) -> Result<(), DeltaError> {
     crate::delta::clone::reject_overlap(src, dst)?;
@@ -31,53 +43,14 @@ pub fn apfs_clone_directory(src: &Path, dst: &Path) -> Result<(), DeltaError> {
         fs::remove_dir_all(dst)?;
     }
 
-    let c_src = CString::new(src.as_os_str().as_bytes())
-        .map_err(|e| DeltaError::ClonefileError(e.to_string()))?;
-    let c_dst = CString::new(dst.as_os_str().as_bytes())
-        .map_err(|e| DeltaError::ClonefileError(e.to_string()))?;
-
-    // SAFETY: `c_src` and `c_dst` are valid NUL-terminated paths and `CLONE_NOFOLLOW` prevents
-    // following a terminal symlink.
-    let ret = unsafe { clonefile(c_src.as_ptr(), c_dst.as_ptr(), CLONE_NOFOLLOW) };
-    if ret != 0 {
+    if !clonefile_path(src, dst) {
         if fs::symlink_metadata(dst).is_ok() {
             fs::remove_dir_all(dst)?;
         }
         fs::create_dir_all(dst)?;
-        recursive_clone_or_copy(src, dst)?;
+        crate::delta::clone::clone_tree(src, dst)?;
     }
 
-    Ok(())
-}
-
-fn recursive_clone_or_copy(src: &Path, dst: &Path) -> Result<(), DeltaError> {
-    let metadata = fs::symlink_metadata(src)?;
-    if metadata.file_type().is_symlink() {
-        std::os::unix::fs::symlink(fs::read_link(src)?, dst)?;
-    } else if metadata.is_dir() {
-        fs::create_dir_all(dst)?;
-        for entry in fs::read_dir(src)? {
-            let entry = entry?;
-            let path = entry.path();
-            let dest_path = dst.join(entry.file_name());
-            recursive_clone_or_copy(&path, &dest_path)?;
-        }
-        fs::set_permissions(dst, metadata.permissions())?;
-    } else if metadata.is_file() {
-        let c_src = CString::new(src.as_os_str().as_bytes())
-            .map_err(|e| DeltaError::ClonefileError(e.to_string()))?;
-        let c_dst = CString::new(dst.as_os_str().as_bytes())
-            .map_err(|e| DeltaError::ClonefileError(e.to_string()))?;
-        // SAFETY: `c_src` and `c_dst` are valid NUL-terminated file paths.
-        if unsafe { clonefile(c_src.as_ptr(), c_dst.as_ptr(), CLONE_NOFOLLOW) } != 0 {
-            fs::copy(src, dst)?;
-        }
-    } else {
-        return Err(DeltaError::ClonefileError(format!(
-            "Unsupported workspace inode: {}",
-            src.display()
-        )));
-    }
     Ok(())
 }
 
@@ -120,7 +93,7 @@ mod tests {
         fs::write(outside.path().join("private"), b"private").unwrap();
         std::os::unix::fs::symlink(outside.path(), src.path().join("directory_link")).unwrap();
         std::os::unix::fs::symlink("missing", src.path().join("dangling_link")).unwrap();
-        recursive_clone_or_copy(src.path(), dst.path()).unwrap();
+        crate::delta::clone::clone_tree(src.path(), dst.path()).unwrap();
         for name in ["directory_link", "dangling_link"] {
             assert!(
                 fs::symlink_metadata(dst.path().join(name))

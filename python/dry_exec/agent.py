@@ -5,7 +5,6 @@ import inspect
 import json
 import os
 from collections.abc import Awaitable, Callable
-from typing import Protocol
 
 from pydantic import ValidationError
 
@@ -17,22 +16,10 @@ from dry_exec.exceptions import (
     SchemaViolationError,
     SyscallBoundaryError,
 )
-from dry_exec.models import DecisionReceipt, StateDelta
+from dry_exec.models import StateDelta
 from dry_exec.schemas import Action, Environment
 
 LlmCaller = Callable[[str, list[dict[str, str]]], str | Awaitable[str]]
-
-
-class AgentLogger(Protocol):
-    """Structural logger protocol accepted by Agent for execution tracing."""
-
-    def render_action_header(
-        self, environment: Environment, action: Action
-    ) -> None: ...
-    def render_delta(self, delta: StateDelta, trial_id: int) -> None: ...
-    def render_decision(self, decision: DecisionReceipt | None) -> None: ...
-    def render_commit_prompt(self, confirmed: bool) -> None: ...
-    def render_error(self, error: Exception, trial_id: int) -> None: ...
 
 
 class AgentExecutionResult:
@@ -70,10 +57,8 @@ class Agent:
         self,
         task: str | None = None,
         llm: LlmCaller | None = None,
-        llm_caller: LlmCaller | None = None,
         environment: Environment | None = None,
         client: DryExecClient | None = None,
-        logger: AgentLogger | None = None,
         max_retries: int = 3,
         workspace_dir: str | None = None,
     ):
@@ -84,10 +69,9 @@ class Agent:
             memory_limit_bytes=64 * 1024 * 1024,
         )
         self.client = client or DryExecClient()
-        self.logger = logger
         self.max_retries = max_retries
         self.workspace_dir = workspace_dir
-        self.llm: LlmCaller = llm or llm_caller or self._resolve_default_llm()
+        self.llm: LlmCaller = llm or self._resolve_default_llm()
 
     def _resolve_default_llm(self) -> LlmCaller:
         """Resolve the configured OpenAI caller or fall back to the offline mock when no API key is set."""
@@ -176,9 +160,6 @@ class Agent:
                 )
                 continue
 
-            if self.logger is not None:
-                self.logger.render_action_header(self.environment, action)
-
             trial_result = None
             try:
                 # A workspace-backed commit runs the trial exactly once. Without a workspace the
@@ -196,10 +177,6 @@ class Agent:
                         self.environment, action
                     )
 
-                if self.logger is not None:
-                    self.logger.render_delta(delta, trial_id=trial)
-                    self.logger.render_decision(delta.decision)
-
                 enforce_escalation(delta.decision, force=force)
 
                 routing = (
@@ -210,8 +187,6 @@ class Agent:
                 if auto_commit and trial_result is not None:
                     await trial_result.commit(force=force)
                     committed = True
-                    if self.logger is not None:
-                        self.logger.render_commit_prompt(confirmed=True)
                 else:
                     committed = False
 
@@ -228,8 +203,6 @@ class Agent:
             except SchemaViolationError as sve:
                 err_msg = f"Schema boundary violation: {sve.violation_type} on target '{sve.invalid_target}'"
                 error_history.append(err_msg)
-                if self.logger is not None:
-                    self.logger.render_error(sve, trial_id=trial)
                 conversation_history.append(
                     {"role": "assistant", "content": action.model_dump_json()}
                 )
@@ -243,8 +216,6 @@ class Agent:
             except SyscallBoundaryError as sbe:
                 err_msg = f"Syscall boundary violation: syscall_nr {sbe.syscall_nr} at 0x{sbe.instruction_pointer:x}"
                 error_history.append(err_msg)
-                if self.logger is not None:
-                    self.logger.render_error(sbe, trial_id=trial)
                 conversation_history.append(
                     {"role": "assistant", "content": action.model_dump_json()}
                 )
@@ -263,8 +234,6 @@ class Agent:
             except DryExecError as dee:
                 err_msg = f"Boundary error: {dee}"
                 error_history.append(err_msg)
-                if self.logger is not None:
-                    self.logger.render_error(dee, trial_id=trial)
                 conversation_history.append(
                     {"role": "assistant", "content": action.model_dump_json()}
                 )
@@ -317,6 +286,3 @@ class Agent:
                 "payload": {"state": "active"},
             }
         )
-
-
-DryExecAgent = Agent

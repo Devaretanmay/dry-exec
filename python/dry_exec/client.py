@@ -1,19 +1,16 @@
 """Async client for dry-exec ephemeral kernel isolation."""
 
 import asyncio
-import atexit
 import hashlib
-import importlib.util
 import os
 import shutil
 import sys
 import tempfile
 import uuid
-import zipfile
-from collections.abc import Coroutine, Mapping
-from contextlib import AbstractAsyncContextManager
+from collections.abc import AsyncIterator, Coroutine, Mapping
+from contextlib import AbstractAsyncContextManager, asynccontextmanager
 from pathlib import Path
-from types import ModuleType, TracebackType
+from types import TracebackType
 from typing import Any, TypeVar
 
 from dry_exec._callable import extract_command_from_mapping
@@ -35,24 +32,6 @@ from dry_exec.models import (
 from dry_exec.schemas import Action, Environment, SecurityLevel
 
 _T = TypeVar("_T")
-_WHEEL_TEMP_DIRS: list[tempfile.TemporaryDirectory[str]] = []
-
-
-def _cleanup_wheel_temp_dirs() -> None:
-    while _WHEEL_TEMP_DIRS:
-        _WHEEL_TEMP_DIRS.pop().cleanup()
-
-
-atexit.register(_cleanup_wheel_temp_dirs)
-
-
-def _load_module_from_path(so_path: Path) -> ModuleType | None:
-    spec = importlib.util.spec_from_file_location("_dry_exec_ffi", so_path)
-    if spec is None or spec.loader is None:
-        return None
-    mod = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(mod)
-    return mod
 
 
 def _load_native_ffi() -> Any | None:
@@ -66,38 +45,7 @@ def _load_native_ffi() -> Any | None:
 
             return ffi
         except ImportError:
-            pass
-
-    repo_root = Path(__file__).resolve().parent.parent.parent
-    candidates = list(repo_root.glob("target/**/_dry_exec_ffi*.so")) + list(
-        repo_root.glob("target/wheels/*.whl")
-    )
-    for candidate in candidates:
-        if candidate.suffix == ".whl":
-            try:
-                with zipfile.ZipFile(candidate, "r") as z:
-                    for name in z.namelist():
-                        if name.endswith(".so"):
-                            tmp_dir = tempfile.TemporaryDirectory(
-                                prefix="dry_exec_ffi_"
-                            )
-                            tmp_so = Path(tmp_dir.name) / Path(name).name
-                            tmp_so.write_bytes(z.read(name))
-                            mod = _load_module_from_path(tmp_so)
-                            if mod is not None:
-                                _WHEEL_TEMP_DIRS.append(tmp_dir)
-                                return mod
-                            tmp_dir.cleanup()
-            except (OSError, ImportError, zipfile.BadZipFile):
-                continue
-        else:
-            try:
-                mod = _load_module_from_path(candidate)
-                if mod is not None:
-                    return mod
-            except (OSError, ImportError):
-                continue
-    return None
+            return None
 
 
 _dry_exec_ffi: Any | None = _load_native_ffi()
@@ -888,32 +836,19 @@ class DryExecClient:
     ) -> AbstractAsyncContextManager[Trial]:
         """Async context manager for an ephemeral trial."""
 
-        class _TrialContextManager:
-            def __init__(self, client: "DryExecClient"):
-                self._client = client
-                self._trial: Trial | None = None
+        @asynccontextmanager
+        async def _trial_context() -> AsyncIterator[Trial]:
+            trial = await self.run_trial(
+                environment=environment,
+                action=action,
+                workspace_dir=workspace_dir,
+                trigger_blocked_syscall=trigger_blocked_syscall,
+                request_to_trigger=request_to_trigger,
+            )
+            try:
+                yield trial
+            finally:
+                if not trial.is_committed and not trial.is_rolled_back:
+                    await trial.rollback()
 
-            async def __aenter__(self) -> Trial:
-                self._trial = await self._client.run_trial(
-                    environment=environment,
-                    action=action,
-                    workspace_dir=workspace_dir,
-                    trigger_blocked_syscall=trigger_blocked_syscall,
-                    request_to_trigger=request_to_trigger,
-                )
-                return self._trial
-
-            async def __aexit__(
-                self,
-                exc_type: type[BaseException] | None,
-                exc_val: BaseException | None,
-                exc_tb: TracebackType | None,
-            ) -> None:
-                if (
-                    self._trial
-                    and not self._trial.is_committed
-                    and not self._trial.is_rolled_back
-                ):
-                    await self._trial.rollback()
-
-        return _TrialContextManager(self)
+        return _trial_context()
