@@ -8,9 +8,14 @@ use std::io::Read;
 use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
 
+// `libc::mode_t` is `u16` on macOS and `u32` on Linux.
+#[allow(clippy::unnecessary_cast)]
 const S_IFMT: u32 = libc::S_IFMT as u32;
+#[allow(clippy::unnecessary_cast)]
 const S_IFDIR: u32 = libc::S_IFDIR as u32;
+#[allow(clippy::unnecessary_cast)]
 const S_IFLNK: u32 = libc::S_IFLNK as u32;
+#[allow(clippy::unnecessary_cast)]
 const S_IFREG: u32 = libc::S_IFREG as u32;
 
 /// Default upper bound on bytes captured per version of a modified file (8 MiB).
