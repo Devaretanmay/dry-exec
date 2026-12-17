@@ -10,7 +10,7 @@ Explore state mutations without consequences. Commit only what you approve.
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
 [![Rust](https://img.shields.io/badge/Rust-1.88+-orange.svg)](https://www.rust-lang.org/)
 [![Python](https://img.shields.io/badge/Python-3.11+-blue.svg)](https://www.python.org/)
-[![Platform](https://img.shields.io/badge/Platform-Linux%20%7C%20macOS-green.svg)](#architecture-dual-backend-engine)
+[![Platform](https://img.shields.io/badge/Platform-Linux%20%7C%20macOS-green.svg)](#architecture-shared-trial-engine--dual-backend-core)
 [![CI](https://github.com/Devaretanmay/dry-exec/actions/workflows/ci.yml/badge.svg)](https://github.com/Devaretanmay/dry-exec/actions/workflows/ci.yml)
 
 </div>
@@ -26,7 +26,7 @@ One AI agent is a cool demo. Running 100 autonomous agents in production is a st
 - External API calls leak real credentials, spam webhooks, or trigger real billing.
 - Cleaning up failed agent attempts turns into an emergency pager rotation.
 
-`dry-exec` gives every proposed action an ephemeral trial run. The action executes behind native OS boundaries (Linux namespaces or macOS Seatbelt + APFS copy-on-write). The SDK captures every mutation and returns a structured `StateDelta` receipt containing modified filesystem inodes, network calls, stdout, stderr, and exit codes.
+`dry-exec` gives every proposed action an ephemeral trial run. The action executes behind native OS boundaries (Linux namespaces or macOS Seatbelt + APFS copy-on-write). Both the Python SDK (`dry-exec`) and the zero-Python C/C++ library (`libdryexec`) share one Rust engine that captures every mutation—filesystem inodes, network calls, stdout, stderr, and exit codes—before anything touches your workspace.
 
 The mental model: **`git diff` for runtime execution.**
 
@@ -48,17 +48,23 @@ The mental model: **`git diff` for runtime execution.**
 
 ## Installation
 
-Install directly from PyPI:
+### Python SDK
+
+Install directly from PyPI (or lock to `dry-exec==0.1.0`):
 
 ```bash
 pip install dry-exec
 ```
 
-Or lock to a specific release:
+### Native C99 / C++17 library (`libdryexec`, zero Python required)
+
+Build `libdryexec` (`target/release/libdryexec.{dylib,so,a}`) from source against `include/dryexec.h`:
 
 ```bash
-pip install dry-exec==0.1.0
+cargo build --release -p dry-exec-c
 ```
+
+Or download a tagged `libdryexec-{linux-x86_64,macos-arm64}.tar.gz` release archive containing `include/dryexec.h`, static/shared libraries, and a `pkg-config` (`dryexec.pc`) descriptor. Link dynamically with `-Iinclude -Ltarget/release -ldryexec`, or statically with `target/release/libdryexec.a -lpthread -ldl -lm` on Linux (add `-framework Security` on macOS).
 
 ---
 
@@ -315,9 +321,9 @@ cargo check -p dry-exec-core --features laya
 | [`api_payment_exploration.py`](examples/api_payment_exploration.py) | Payment API exploration with mock interception |
 | [`langchain_tool.py`](examples/integrations/langchain_tool.py) | LangChain tool wrapper |
 
-### Native C99 embedding (`libdryexec`)
+### Native C99 / C++17 embedding (`libdryexec`)
 
-Build `libdryexec` (`target/release/libdryexec.{dylib,so,a}`) with zero Python dependency and link against `include/dryexec.h` *(C ABI marked experimental prior to v1.0)*:
+Build `libdryexec` (`target/release/libdryexec.{dylib,so,a}`) with zero Python dependency and link against [`include/dryexec.h`](include/dryexec.h) *(C ABI marked experimental prior to v1.0)*:
 
 ```c
 #include "dryexec.h"
@@ -335,8 +341,17 @@ if (dryexec_trial_run(&opts, &trial, &err) == DRYEXEC_STATUS_OK) {
     /* Inspect diffs while ./my_project stays untouched, then decide */
     dryexec_trial_commit(trial, DRYEXEC_COMMIT_AUTHORIZATION_NORMAL, &err);
     dryexec_trial_free(trial);
+} else {
+    /* Inspect dryexec_error_code(err) / dryexec_error_message(err) */
+    dryexec_error_free(err);
 }
 ```
+
+Key C ABI contracts documented in [`include/dryexec.h`](include/dryexec.h) and demonstrated end-to-end in [`examples/c/workspace_trial.c`](examples/c/workspace_trial.c):
+- **Versioning & sizing**: Always initialize `DryexecTrialOptions` via `dryexec_trial_options_init(&opts, sizeof(opts))` and zero-initialize `DryexecMockEndpoint` with `struct_size = sizeof(DryexecMockEndpoint)`.
+- **Explicit commit authorization**: `DRYEXEC_COMMIT_AUTHORIZATION_NORMAL` (`0`) commits auto-approved `Allowed` trials; `DRYEXEC_COMMIT_AUTHORIZATION_APPROVE_ESCALATED` (`1`) approves escalated `Allowed` trials. `Blocked`, `Violated`, missing receipts, and stale workspace conflicts are refused.
+- **Mock proxy routes & limits**: Pass `DryexecMockEndpoint` arrays via `opts.mock_endpoints` and configure `timeout_ms`, `max_stdout_bytes`, `max_stderr_bytes`, and `max_capture_bytes`.
+- **Ownership, rollback & crash recovery**: Release handles with `dryexec_trial_free`, `dryexec_error_free`, and `dryexec_string_free`. Freeing a `PendingReview` handle rolls back scratch state automatically; run `dryexec_recover_workspace_journals` to recover interrupted `.dex_journal_*` state. Synchronize read inspection getters against `dryexec_trial_free`.
 
 Verify both C99 (dynamic + static) and C++17 integration cleanly:
 

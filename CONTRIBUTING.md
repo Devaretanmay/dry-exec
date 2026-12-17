@@ -4,12 +4,12 @@ Thanks for your interest in contributing to `dry-exec`! We love contributions th
 
 ## Architectural mental model
 
-`dry-exec` is a kernel-level execution layer designed for autonomous AI agents. It gives each proposed action an isolated trial and returns a structured `StateDelta` receipt before anything is committed to a durable environment:
-1. **Linux namespace isolation**: Strict separation across PID, NET, MOUNT, IPC, and UTS namespaces.
-2. **macOS Seatbelt sandboxing**: Kernel-level mandatory access control (MAC) combined with APFS copy-on-write `clonefile` snapshots.
-3. **Deterministic state deltas**: $O(P_{\text{dirty}})$ memory page-table diffing via kernel soft-dirty tracking and tmpfs inode diffs.
-4. **Transparent proxy interception**: Ephemeral loopback proxy that serves deterministic mock responses for registered routes and records schema breaches for unregistered routes.
-5. **Type-safe Python SDK and PyO3 FFI**: Synchronous Pydantic V2 validation, release of the Python GIL during kernel isolation, and non-blocking runtime execution.
+`dry-exec` is a kernel-level execution engine for autonomous AI agents and embedded C/C++ hosts. Both `libdryexec` (`crates/dry-exec-c`) and the Python SDK (`python/dry_exec` + `crates/dry-exec-pyo3`) share `dry-exec-core`, giving each proposed action an isolated trial and returning a structured `StateDelta` receipt before anything commits to a durable workspace:
+1. **Linux namespace isolation**: Strict separation across PID, NET, MOUNT, IPC, and UTS namespaces with optional Landlock write containment.
+2. **macOS Seatbelt sandboxing**: Kernel-level mandatory access control (MAC) combined with APFS copy-on-write `clonefile` snapshots and `kqueue` monitoring.
+3. **Deterministic state deltas**: $O(P_{\text{dirty}})$ memory page-table diffing via kernel soft-dirty tracking and bounded single-pass `O_NOFOLLOW` filesystem diffs.
+4. **Transparent proxy interception**: Ephemeral loopback proxy serving deterministic mock responses for registered routes and recording schema breaches for unregistered routes.
+5. **Shared trial engine, C99 ABI & PyO3 FFI**: Journaled commit/recovery and conflict detection in `dry-exec-core::trial`, zero-Python C99/C++17 bindings (`libdryexec` + `cbindgen`-synced `include/dryexec.h`), and a type-safe Pydantic V2 Python SDK with `py.detach` GIL release.
 
 ## Architectural terminology
 

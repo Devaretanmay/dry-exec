@@ -20,7 +20,7 @@ Prompt injection can cause an agent to propose an unintended command, target, or
 - **Linux namespaces + Landlock**: `CLONE_NEWNS` marks mounts private (`MS_REC | MS_PRIVATE`), remounts host paths read-only, and mounts private `tmpfs` over the ephemeral root and sterile `/proc` over the host procfs (plus the trial copy when a workspace is bound). When `USERNS_LANDLOCK` is active, Landlock (ABI >= 3) enforces path-level write containment even against in-namespace remount attempts.
 - **macOS Seatbelt**: Uses `(deny default)` with explicit denials for `$HOME/.ssh`, `$HOME/.aws`, `$HOME/.gnupg`, `$HOME/.docker`, `$HOME/.kube`, `$HOME/.config/gcloud`, and `$HOME/.netrc`, while allowing read-only execution of configured system/Python runtime paths and restricting writes strictly to validated temporary/trial subdirectories.
 
-This reduces blast radius, not guarantee that every application-specific secret location is known. Do not mount secret stores into a trial unless required and reviewed.
+This reduces blast radius; it does not guarantee that every application-specific secret location is known. Do not mount secret stores into a trial unless required and reviewed.
 
 ### Process, IPC, UTS & syscall interception (`seccomp-bpf`)
 
@@ -33,7 +33,7 @@ Processes run against Copy-on-Write (`MAP_PRIVATE`) mappings and cloned/tmpfs sc
 
 ### Escape vectors
 
-Relevant escape classes include kernel vulnerabilities, namespace or Seatbelt profile errors, unsafe native FFI, device access, and dependency compromise. Keep host kernels, Python, Rust, and dependencies patched.
+Relevant escape classes include kernel vulnerabilities, namespace or Seatbelt profile errors, unsafe native FFI or malformed C ABI pointers/handles, device access, and dependency compromise. `libdryexec` validates `abi_version`, `struct_size`, reserved bytes, enum/boolean discriminants, and explicit commit authorizations at the C boundary, but callers must still uphold handle-lifetime and pointer validity invariants documented in `include/dryexec.h`. Keep host kernels, Python, Rust, and dependencies patched.
 
 ### Network leakage & transparent proxy
 
