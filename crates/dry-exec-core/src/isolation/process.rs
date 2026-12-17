@@ -83,18 +83,14 @@ extern "C" fn sigsys_handler(
     }
 }
 
-#[cfg(target_arch = "x86_64")]
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
 unsafe fn libc_siginfo_syscall(info: &libc::siginfo_t) -> u32 {
     // On 64-bit Linux siginfo_t, `_sifields` is 8-byte aligned and therefore
     // begins at offset 16: si_call_addr (16) then si_syscall (24).
-    let ptr = (info as *const libc::siginfo_t as *const u8).add(24) as *const i32;
-    *ptr as u32
-}
-
-#[cfg(target_arch = "aarch64")]
-unsafe fn libc_siginfo_syscall(info: &libc::siginfo_t) -> u32 {
-    let ptr = (info as *const libc::siginfo_t as *const u8).add(24) as *const i32;
-    *ptr as u32
+    unsafe {
+        let ptr = (info as *const libc::siginfo_t as *const u8).add(24) as *const i32;
+        *ptr as u32
+    }
 }
 
 #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
@@ -102,16 +98,12 @@ unsafe fn libc_siginfo_syscall(_info: &libc::siginfo_t) -> u32 {
     0
 }
 
-#[cfg(target_arch = "x86_64")]
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
 unsafe fn libc_siginfo_call_addr(info: &libc::siginfo_t) -> *mut libc::c_void {
-    let ptr = (info as *const libc::siginfo_t as *const u8).add(16) as *const *mut libc::c_void;
-    *ptr
-}
-
-#[cfg(target_arch = "aarch64")]
-unsafe fn libc_siginfo_call_addr(info: &libc::siginfo_t) -> *mut libc::c_void {
-    let ptr = (info as *const libc::siginfo_t as *const u8).add(16) as *const *mut libc::c_void;
-    *ptr
+    unsafe {
+        let ptr = (info as *const libc::siginfo_t as *const u8).add(16) as *const *mut libc::c_void;
+        *ptr
+    }
 }
 
 #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
