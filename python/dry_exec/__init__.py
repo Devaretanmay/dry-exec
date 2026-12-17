@@ -1,11 +1,12 @@
 """dry-exec: Ephemeral execution primitive for deterministic state exploration."""
 
+import asyncio
 import functools
 import inspect
-import os
 import sys
 import uuid
-from collections.abc import Callable, Coroutine
+from collections.abc import Callable, Coroutine, Sequence
+from pathlib import Path
 from typing import Any, ParamSpec, overload
 
 from dry_exec._callable import (
@@ -83,19 +84,13 @@ def _prepare_callable_action(
     return action, script_path
 
 
-def _unlink_silent(path: str) -> None:
-    try:
-        os.unlink(path)
-    except FileNotFoundError:
-        pass
-
-
 async def _execute_with_workspace(
     client: "DryExecClient",
     environment: Environment,
     action: Action,
     workspace_dir: str | None,
     commit: bool,
+    force: bool = False,
 ) -> StateDelta:
     """Execute against a workspace trial and apply the captured delta exactly once.
 
@@ -104,7 +99,7 @@ async def _execute_with_workspace(
     """
     if not commit and workspace_dir is None:
         delta = await client.execute_ephemeral_action(environment, action)
-        enforce_escalation(delta.decision, force=commit)
+        enforce_escalation(delta.decision, force=force)
         return delta
 
     if workspace_dir is None:
@@ -119,9 +114,9 @@ async def _execute_with_workspace(
         workspace_dir=workspace_dir,
     )
     try:
-        enforce_escalation(trial.decision, force=commit)
+        enforce_escalation(trial.decision, force=force)
         if commit:
-            await trial.commit(force=commit)
+            await trial.commit(force=force)
         else:
             await trial.rollback()
     except BaseException:
@@ -139,6 +134,7 @@ def dry_run(
     allowed_targets: set[str] | None = None,
     memory_limit_bytes: int = 64 * 1024 * 1024,
     commit: bool = False,
+    force: bool = False,
     workspace_dir: str | None = None,
     client: DryExecClient | None = None,
 ) -> Callable[_P, Coroutine[Any, Any, StateDelta]]: ...
@@ -152,6 +148,7 @@ def dry_run(
     allowed_targets: set[str] | None = None,
     memory_limit_bytes: int = 64 * 1024 * 1024,
     commit: bool = False,
+    force: bool = False,
     workspace_dir: str | None = None,
     client: DryExecClient | None = None,
 ) -> Callable[_P, StateDelta]: ...
@@ -165,6 +162,7 @@ def dry_run(
     allowed_targets: set[str] | None = None,
     memory_limit_bytes: int = 64 * 1024 * 1024,
     commit: bool = False,
+    force: bool = False,
     workspace_dir: str | None = None,
     client: DryExecClient | None = None,
 ) -> Callable[[Callable[..., Any]], Callable[..., Any]]: ...
@@ -177,6 +175,7 @@ def dry_run(
     allowed_targets: set[str] | None = None,
     memory_limit_bytes: int = 64 * 1024 * 1024,
     commit: bool = False,
+    force: bool = False,
     workspace_dir: str | None = None,
     client: DryExecClient | None = None,
 ) -> Callable[..., Any]:
@@ -209,9 +208,10 @@ def dry_run(
                         action,
                         workspace_dir,
                         commit,
+                        force=force,
                     )
                 finally:
-                    _unlink_silent(script_path)
+                    await asyncio.to_thread(Path(script_path).unlink, missing_ok=True)
 
             return async_wrapper
         else:
@@ -229,10 +229,11 @@ def dry_run(
                             action,
                             workspace_dir,
                             commit,
+                            force=force,
                         )
                     )
                 finally:
-                    _unlink_silent(script_path)
+                    Path(script_path).unlink(missing_ok=True)
 
             return sync_wrapper
 
@@ -247,6 +248,7 @@ def run(
     *args: Any,
     environment: Environment | None = None,
     commit: bool = False,
+    force: bool = False,
     workspace_dir: str | None = None,
     client: DryExecClient | None = None,
     **kwargs: Any,
@@ -255,10 +257,11 @@ def run(
 
 @overload
 def run(
-    target: Callable[..., Any] | str,
+    target: Callable[..., Any] | str | Sequence[str],
     *args: Any,
     environment: Environment | None = None,
     commit: bool = False,
+    force: bool = False,
     workspace_dir: str | None = None,
     client: DryExecClient | None = None,
     **kwargs: Any,
@@ -266,18 +269,31 @@ def run(
 
 
 def run(
-    target: Callable[..., Any] | str,
+    target: Callable[..., Any] | str | Sequence[str],
     *args: Any,
     environment: Environment | None = None,
     commit: bool = False,
+    force: bool = False,
     workspace_dir: str | None = None,
     client: DryExecClient | None = None,
     **kwargs: Any,
 ) -> StateDelta | Coroutine[Any, Any, StateDelta]:
-    """Executes a callable or shell command within an ephemeral isolation boundary."""
+    """Executes a callable, shell command string, or argv sequence in an isolated boundary."""
     exec_client = client or DryExecClient()
 
-    if isinstance(target, str):
+    if isinstance(target, (bytes, bytearray)):
+        raise TypeError("Command target must be str, Sequence[str], or callable")
+
+    if isinstance(target, (str, Sequence)):
+        command: str | list[str]
+        if isinstance(target, str):
+            if not target.strip():
+                raise ValueError("Command string must not be empty")
+            command = target
+        else:
+            command = [str(part) for part in target]
+            if not command:
+                raise ValueError("Command argv sequence must not be empty")
         target_env = environment or Environment(
             name="cli_ephemeral_sandbox",
             allowed_mutation_targets={"*"},
@@ -286,7 +302,7 @@ def run(
             action_id=f"act_cmd_{uuid.uuid4().hex[:6]}",
             target_resource="shell_command",
             mutation_type="execute",
-            payload={"command": target},
+            payload={"command": command},
         )
         return _exec_coro_safely(
             _execute_with_workspace(
@@ -295,6 +311,7 @@ def run(
                 action,
                 workspace_dir,
                 commit,
+                force=force,
             )
         )
     elif callable(target):
@@ -302,6 +319,7 @@ def run(
             target,
             environment=environment,
             commit=commit,
+            force=force,
             workspace_dir=workspace_dir,
             client=exec_client,
         )
@@ -309,7 +327,7 @@ def run(
         return result
     else:
         raise TypeError(
-            f"Expected callable or shell command string, got {type(target).__name__}"
+            f"Expected callable, command string, or argv sequence, got {type(target).__name__}"
         )
 
 

@@ -72,7 +72,8 @@ static void remove_tree(const char *path) {
                     continue;
                 }
                 char child[1024];
-                snprintf(child, sizeof(child), "%s/%s", path, ent->d_name);
+                int n = snprintf(child, sizeof(child), "%s/%s", path, ent->d_name);
+                CHECK(n > 0 && (size_t)n < sizeof(child));
                 remove_tree(child);
             }
             closedir(dir);
@@ -86,8 +87,15 @@ static void remove_tree(const char *path) {
 static int g_dir_seq = 0;
 
 static void make_tmpdir(char *tmpl, const char *tag) {
-    snprintf(tmpl, 256, "/tmp/libdryexec_%s_%ld_%d", tag, (long)getpid(), g_dir_seq++);
-    CHECK(mkdir(tmpl, 0755) == 0);
+    for (int attempt = 0; attempt < 32; attempt++) {
+        int n = snprintf(tmpl, 256, "/tmp/libdryexec_%s_%ld_%d", tag, (long)getpid(), g_dir_seq++);
+        CHECK(n > 0 && n < 256);
+        if (mkdir(tmpl, 0755) == 0) {
+            return;
+        }
+        CHECK(errno == EEXIST);
+    }
+    CHECK(0 && "failed to allocate unique temp directory");
 }
 
 static void test_workspace_commit_and_rollback(void) {
@@ -395,7 +403,11 @@ static void test_abi_compat_recovery_and_repeat_loop(void) {
     /* hex("data.txt") = 646174612e747874 */
     FILE *mf = fopen(j_manifest, "wb");
     CHECK(mf != NULL);
-    fprintf(mf, "DRYEXEC_JOURNAL_V1\nWORKSPACE_HEX=2f\nSTATUS=PREPARED\nBACKUP 646174612e747874 bak_0\n");
+    fprintf(mf, "DRYEXEC_JOURNAL_V1\nWORKSPACE_HEX=");
+    for (const char *p = ws; *p; p++) {
+        fprintf(mf, "%02x", (unsigned char)*p);
+    }
+    fprintf(mf, "\nSTATUS=PREPARED\nBACKUP 646174612e747874 bak_0\n");
     CHECK(fclose(mf) == 0);
 
     size_t rec_count = 0;

@@ -37,16 +37,17 @@ pub fn sha256_file(path: &Path) -> std::io::Result<[u8; 32]> {
     let mut hasher = Sha256::new();
     let mut buf = [0u8; 64 * 1024];
     loop {
-        let n = file.read(&mut buf)?;
-        if n == 0 {
-            break;
+        match file.read(&mut buf) {
+            Ok(0) => break,
+            Ok(n) => hasher.update(&buf[..n]),
+            Err(err) if err.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(err) => return Err(err),
         }
-        hasher.update(&buf[..n]);
     }
     Ok(hasher.finalize())
 }
 
-/// Format a 32-byte digest as lowercase hex.
+/// Format bytes as lowercase hex.
 pub fn hex_encode(bytes: &[u8]) -> String {
     const HEX: &[u8; 16] = b"0123456789abcdef";
     let mut out = String::with_capacity(bytes.len() * 2);
@@ -55,6 +56,22 @@ pub fn hex_encode(bytes: &[u8]) -> String {
         out.push(HEX[(b & 0x0f) as usize] as char);
     }
     out
+}
+
+/// Decode an even-length hex string into raw bytes.
+pub fn hex_decode(hex: &str) -> Result<Vec<u8>, String> {
+    let trimmed = hex.trim();
+    if !trimmed.is_ascii() || !trimmed.len().is_multiple_of(2) {
+        return Err("Invalid hex string length or non-ASCII characters".to_string());
+    }
+    let mut out = Vec::with_capacity(trimmed.len() / 2);
+    for pair in trimmed.as_bytes().as_chunks::<2>().0 {
+        let pair_str = std::str::from_utf8(pair).map_err(|e| format!("Invalid hex UTF-8: {e}"))?;
+        let byte = u8::from_str_radix(pair_str, 16)
+            .map_err(|e| format!("Invalid hex byte {pair_str:?}: {e}"))?;
+        out.push(byte);
+    }
+    Ok(out)
 }
 
 #[cfg(test)]

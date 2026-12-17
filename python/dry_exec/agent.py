@@ -1,10 +1,12 @@
 """Streamlined autonomous execution loop with ephemeral dry-run evaluation and self-correction."""
 
 import asyncio
+import importlib
 import inspect
 import json
 import os
 from collections.abc import Awaitable, Callable
+from typing import Any, cast
 
 from pydantic import ValidationError
 
@@ -62,6 +64,8 @@ class Agent:
         max_retries: int = 3,
         workspace_dir: str | None = None,
     ):
+        if max_retries < 1:
+            raise ValueError("max_retries must be >= 1")
         self.task = task
         self.environment = environment or Environment(
             name="ephemeral_agent_sandbox",
@@ -78,7 +82,7 @@ class Agent:
         api_key = os.environ.get("OPENAI_API_KEY", "").strip()
         if api_key:
             try:
-                import openai  # type: ignore[import-not-found]
+                openai = importlib.import_module("openai")
             except ImportError as exc:
                 raise RuntimeError(
                     "OPENAI_API_KEY is set, but the 'openai' package is not installed. "
@@ -91,7 +95,7 @@ class Agent:
             def _openai_caller(task: str, history: list[dict[str, str]]) -> str:
                 resp = client.chat.completions.create(
                     model=model,
-                    messages=history,
+                    messages=cast(Any, history),
                     temperature=0.0,
                 )
                 return resp.choices[0].message.content or "{}"
@@ -263,7 +267,9 @@ class Agent:
         allowed = (
             "default_resource"
             if "*" in self.environment.allowed_mutation_targets
-            else next(iter(self.environment.allowed_mutation_targets))
+            else next(
+                iter(self.environment.allowed_mutation_targets), "default_resource"
+            )
         )
         if (
             "Schema boundary violation" in last_message

@@ -16,6 +16,8 @@ ENV VIRTUAL_ENV=/opt/venv
 RUN python3 -m venv "$VIRTUAL_ENV"
 ENV PATH="$VIRTUAL_ENV/bin:$PATH"
 
+RUN cargo install --locked cbindgen
+
 RUN pip install --no-cache-dir \
     "maturin>=1.8,<2.0" \
     "pytest>=8.0,<9.0" \

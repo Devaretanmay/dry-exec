@@ -1,6 +1,5 @@
 //! macOS APFS Copy-on-Write (clonefile) filesystem snapshotting and diffing engine.
 
-use crate::delta::types::FsMutation;
 use crate::error::DeltaError;
 use std::ffi::CString;
 use std::fs;
@@ -39,42 +38,21 @@ pub fn apfs_clone_directory(src: &Path, dst: &Path) -> Result<(), DeltaError> {
     }
 
     // Ensure dst does not already exist as clonefile requires non-existing destination.
-    if fs::symlink_metadata(dst).is_ok() {
-        fs::remove_dir_all(dst)?;
-    }
+    crate::delta::clone::remove_existing_dst(dst)?;
 
     if !clonefile_path(src, dst) {
-        if fs::symlink_metadata(dst).is_ok() {
-            fs::remove_dir_all(dst)?;
-        }
-        fs::create_dir_all(dst)?;
+        crate::delta::clone::remove_existing_dst(dst)?;
         crate::delta::clone::clone_tree(src, dst)?;
     }
 
     Ok(())
 }
 
-/// Computes the filesystem state delta between the baseline state and ephemeral mutations.
-pub fn compute_macos_fs_delta(
-    baseline: &Path,
-    ephemeral: &Path,
-) -> Result<Vec<FsMutation>, DeltaError> {
-    crate::delta::fs::FsSnapshot::capture(baseline)?.compute_delta_at(ephemeral)
-}
-
-/// Computes the filesystem state delta with an explicit per-file capture cap (`max_capture_bytes`).
-pub fn compute_macos_fs_delta_with_limit(
-    baseline: &Path,
-    ephemeral: &Path,
-    max_capture_bytes: u64,
-) -> Result<Vec<FsMutation>, DeltaError> {
-    crate::delta::fs::FsSnapshot::capture(baseline)?
-        .compute_delta_at_with_limit(ephemeral, max_capture_bytes)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::delta::fs::FsSnapshot;
+    use crate::delta::types::FsMutation;
     use tempfile::tempdir;
 
     #[test]
@@ -117,7 +95,10 @@ mod tests {
         std::os::unix::fs::symlink(outside.path(), current.path().join("link")).unwrap();
         std::os::unix::fs::symlink("missing", current.path().join("broken")).unwrap();
         fs::create_dir(current.path().join("empty")).unwrap();
-        let delta = compute_macos_fs_delta(baseline.path(), current.path()).unwrap();
+        let delta = FsSnapshot::capture(baseline.path())
+            .unwrap()
+            .compute_delta_at(current.path())
+            .unwrap();
         let paths: Vec<_> = delta
             .iter()
             .map(|mutation| mutation.path().to_path_buf())
@@ -137,7 +118,10 @@ mod tests {
         let current = tempdir().unwrap();
         fs::write(baseline.path().join("removed"), b"data").unwrap();
         let missing = current.path().join("missing");
-        let delta = compute_macos_fs_delta(baseline.path(), &missing).unwrap();
+        let delta = FsSnapshot::capture(baseline.path())
+            .unwrap()
+            .compute_delta_at(&missing)
+            .unwrap();
         assert!(matches!(&delta[..], [FsMutation::Deleted { .. }]));
     }
 
@@ -158,7 +142,10 @@ mod tests {
         fs::write(clone_target.join("data.txt"), b"mutated data").expect("write mutation");
         fs::write(clone_target.join("new_file.txt"), b"brand new").expect("write new");
 
-        let deltas = compute_macos_fs_delta(src_dir.path(), &clone_target).expect("compute delta");
+        let deltas = FsSnapshot::capture(src_dir.path())
+            .unwrap()
+            .compute_delta_at(&clone_target)
+            .expect("compute delta");
         assert_eq!(deltas.len(), 2);
 
         let created_found = deltas

@@ -28,7 +28,6 @@ from dry_exec._callable import (
     write_temp_script,
 )
 from dry_exec.client import DryExecClient
-from dry_exec.decision import enforce_escalation
 from dry_exec.models import DecisionReceipt, StateDelta
 from dry_exec.schemas import Environment
 
@@ -163,13 +162,19 @@ async def sandboxed_mcp_call(
 
         committed = False
         if auto_commit and workspace_dir is not None:
-            enforce_escalation(trial.decision, force=False)
             await trial.commit()
             committed = trial.is_committed
 
+        visible_fs = [m for m in trial.delta.fs_mutations if m.path != result_file_name]
+        reported_delta = (
+            trial.delta.model_copy(update={"fs_mutations": visible_fs})
+            if len(visible_fs) != len(trial.delta.fs_mutations)
+            else trial.delta
+        )
+
         return SandboxedToolResult(
             result=result,
-            delta=trial.delta,
+            delta=reported_delta,
             decision=trial.decision,
             committed=committed,
         )

@@ -28,9 +28,6 @@ pub enum IsolationError {
 
     #[error("State delta engine error: {0}")]
     DeltaError(#[from] DeltaError),
-
-    #[error("Kernel syscall failure: {0}")]
-    SyscallError(#[from] nix::errno::Errno),
 }
 
 /// Type-safe error variants encountered during state delta computation.

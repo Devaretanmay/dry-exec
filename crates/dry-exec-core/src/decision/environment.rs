@@ -37,6 +37,12 @@ impl DeltaSummary {
     /// Projects a [`StateDelta`] onto its scalar summary (`O(1)` in memory pages and network calls;
     /// counts persistent execution hook hazards across `fs_mutations`).
     pub fn from_state_delta(delta: &StateDelta) -> Self {
+        Self::from(delta)
+    }
+}
+
+impl From<&StateDelta> for DeltaSummary {
+    fn from(delta: &StateDelta) -> Self {
         let deferred_execution_hazards = delta
             .fs_mutations
             .iter()
@@ -53,12 +59,6 @@ impl DeltaSummary {
             duration_nanos: delta.duration_nanos,
             exit_code: delta.exit_code,
         }
-    }
-}
-
-impl From<&StateDelta> for DeltaSummary {
-    fn from(delta: &StateDelta) -> Self {
-        Self::from_state_delta(delta)
     }
 }
 
@@ -79,9 +79,9 @@ impl Default for Environment {
     /// Calibrated defaults, mirrored by the Python `Environment` schema.
     fn default() -> Self {
         Self {
-            max_mutated_bytes: 1_048_576,
-            max_network_calls: 16,
-            max_risk_threshold: 0.5,
+            max_mutated_bytes: crate::trial::DEFAULT_MAX_MUTATED_BYTES,
+            max_network_calls: crate::trial::DEFAULT_MAX_NETWORK_CALLS,
+            max_risk_threshold: crate::trial::DEFAULT_AUTO_COMMIT_THRESHOLD,
         }
     }
 }

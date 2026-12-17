@@ -75,7 +75,6 @@ int main(int argc, char **argv) {
             dryexec_trial_free(trial);
             return 1;
         }
-        dryexec_error_free(err);
         printf("Discarded non-auto-committable trial.\n");
     }
 

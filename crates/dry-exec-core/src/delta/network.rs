@@ -23,11 +23,15 @@ pub struct MockResponse {
     pub jitter_ms: u64,
 }
 
+fn json_headers() -> HashMap<String, String> {
+    HashMap::from([("Content-Type".to_string(), "application/json".to_string())])
+}
+
 impl Default for MockResponse {
     fn default() -> Self {
         Self {
             status_code: 200,
-            headers: HashMap::from([("Content-Type".to_string(), "application/json".to_string())]),
+            headers: json_headers(),
             body: b"{\"status\":\"ok\"}".to_vec(),
             latency_ms: 0,
             jitter_ms: 0,
@@ -44,10 +48,7 @@ pub struct NetworkMockSchema {
 
 impl NetworkMockSchema {
     pub fn new() -> Self {
-        Self {
-            endpoints: HashMap::new(),
-            allowed_hosts: HashSet::new(),
-        }
+        Self::default()
     }
 
     /// Register a deterministic mock response for an HTTP method and path.
@@ -291,20 +292,20 @@ fn find_head_end(buf: &[u8]) -> Option<usize> {
     buf.windows(4).position(|window| window == b"\r\n\r\n")
 }
 
-/// Declared body length from the request head; rejects invalid or duplicate `Content-Length`.
+/// Declared body length from the request head; rejects invalid, duplicate `Content-Length`,
+/// or `Transfer-Encoding` framing.
 fn declared_content_length(head: &[u8]) -> Result<Option<usize>, ()> {
     let mut found: Option<usize> = None;
     for line in String::from_utf8_lossy(head).lines() {
         let Some((name, value)) = line.split_once(':') else {
             continue;
         };
-        if name.trim().eq_ignore_ascii_case("content-length") {
+        let key = name.trim();
+        if key.eq_ignore_ascii_case("transfer-encoding") {
+            return Err(());
+        }
+        if key.eq_ignore_ascii_case("content-length") {
             let parsed = value.trim().parse::<usize>().map_err(|_| ())?;
-            if let Some(prev) = found
-                && prev != parsed
-            {
-                return Err(());
-            }
             if found.is_some() {
                 return Err(());
             }
@@ -360,7 +361,11 @@ struct ParsedHttpRequest {
 fn parse_http_request(raw_request: &[u8]) -> Option<ParsedHttpRequest> {
     let head_end = find_head_end(raw_request)?;
     let body_offset = head_end + 4;
-    if declared_content_length(&raw_request[..head_end]).is_err() {
+    let content_length = declared_content_length(&raw_request[..head_end]).ok()?;
+    let raw_body = &raw_request[body_offset..];
+    if let Some(len) = content_length
+        && raw_body.len() < len
+    {
         return None;
     }
 
@@ -393,7 +398,10 @@ fn parse_http_request(raw_request: &[u8]) -> Option<ParsedHttpRequest> {
         }
         headers.insert(key_trimmed.to_string(), val_trimmed.to_string());
     }
-    let body = raw_request[body_offset..].to_vec();
+    let body = match content_length {
+        Some(len) => raw_body[..len].to_vec(),
+        None => raw_body.to_vec(),
+    };
 
     Some(ParsedHttpRequest {
         method,
@@ -490,11 +498,9 @@ fn resolve_mock_response(
         ),
         None => {
             schema_breaches.fetch_add(1, Ordering::Relaxed);
-            let mut h = HashMap::new();
-            h.insert("Content-Type".to_string(), "application/json".to_string());
             (
                 400,
-                h,
+                json_headers(),
                 b"{\"error\":\"Schema boundary breach: unregistered endpoint\"}".to_vec(),
                 Duration::ZERO,
             )
@@ -535,10 +541,18 @@ fn mock_response_bytes(
         let clean_val = sanitize_header_component(value);
         bytes.extend_from_slice(format!("{clean_key}: {clean_val}\r\n").as_bytes());
     }
-    bytes.extend_from_slice(format!("Content-Length: {}\r\n\r\n", body.len()).as_bytes());
+    bytes.extend_from_slice(
+        format!(
+            "Content-Length: {}\r\nConnection: close\r\n\r\n",
+            body.len()
+        )
+        .as_bytes(),
+    );
     bytes.extend_from_slice(body);
     bytes
 }
+
+const MAX_TLS_CACHE_ENTRIES: usize = 64;
 
 fn cached_tls_config(host: &str, cache: &TlsConfigCache) -> Option<Arc<rustls::ServerConfig>> {
     if let Some(existing) = cache
@@ -564,11 +578,14 @@ fn cached_tls_config(host: &str, cache: &TlsConfigCache) -> Option<Arc<rustls::S
             .ok()?,
     );
     let mut guard = cache.lock().unwrap_or_else(|e| e.into_inner());
+    if guard.len() >= MAX_TLS_CACHE_ENTRIES && !guard.contains_key(host) {
+        return Some(config);
+    }
     Some(guard.entry(host.to_string()).or_insert(config).clone())
 }
 
 fn handle_tls_connection(
-    mut stream: TcpStream,
+    stream: TcpStream,
     target: &str,
     schema: &NetworkMockSchema,
     intercepted: &Arc<Mutex<Vec<InterceptedRequest>>>,
@@ -576,11 +593,6 @@ fn handle_tls_connection(
     tls_cache: &TlsConfigCache,
 ) {
     let host = normalize_host(target);
-    if !schema.allows_host(&host) {
-        schema_breaches.fetch_add(1, Ordering::Relaxed);
-        let _ = stream.write_all(b"HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\n\r\n");
-        return;
-    }
     let Some(config) = cached_tls_config(&host, tls_cache) else {
         return;
     };
@@ -660,16 +672,19 @@ fn handle_connection(
         return;
     }
 
-    if !schema.allowed_hosts.is_empty()
-        && let Some((_, host)) = parsed
-            .headers
-            .iter()
-            .find(|(name, _)| name.eq_ignore_ascii_case("host"))
-        && !schema.allows_host(host)
-    {
+    let header_host = parsed
+        .headers
+        .iter()
+        .find(|(name, _)| name.eq_ignore_ascii_case("host"))
+        .map(|(_, val)| val.as_str());
+    let target_host = absolute_url_host(&parsed.target);
+    let host_disallowed = !schema.allowed_hosts.is_empty()
+        && (header_host.is_some_and(|h| !schema.allows_host(h))
+            || target_host
+                .as_deref()
+                .is_some_and(|h| !schema.allows_host(h)));
+    if host_disallowed {
         schema_breaches.fetch_add(1, Ordering::Relaxed);
-        let mut h = HashMap::new();
-        h.insert("Content-Type".to_string(), "application/json".to_string());
         let body = b"{\"error\":\"Schema boundary breach: host not allowed\"}".to_vec();
         push_intercepted(
             intercepted,
@@ -682,7 +697,7 @@ fn handle_connection(
                 response_body: body.clone(),
             },
         );
-        let _ = stream.write_all(&mock_response_bytes(403, &h, &body));
+        let _ = stream.write_all(&mock_response_bytes(403, &json_headers(), &body));
         return;
     }
 
@@ -870,6 +885,8 @@ mod tests {
             &b"POST /v1/pay HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Length: 4\r\nContent-Length: 5\r\n\r\nabcde"[..],
             &b"POST /v1/pay HTTP/1.1\r\nHost: a.example\r\nHost: b.example\r\n\r\n"[..],
             &b"POST /v1/pay HTTP/1.1\r\nHost: 127.0.0.1"[..],
+            &b"POST /v1/pay HTTP/1.1\r\nHost: pay.example\r\nContent-Length: 10\r\n\r\nhi"[..],
+            &b"POST /v1/pay HTTP/1.1\r\nHost: pay.example\r\nTransfer-Encoding: chunked\r\n\r\n0\r\n\r\n"[..],
         ] {
             let mut stream = TcpStream::connect(("127.0.0.1", proxy.port())).unwrap();
             stream.write_all(bad_payload).unwrap();
@@ -883,14 +900,17 @@ mod tests {
             );
         }
 
-        let mut unallowed = TcpStream::connect(("127.0.0.1", proxy.port())).unwrap();
-        unallowed
-            .write_all(b"CONNECT evil.example:443 HTTP/1.1\r\nHost: evil.example:443\r\n\r\n")
-            .unwrap();
-        let mut denied_resp = Vec::new();
-        unallowed.read_to_end(&mut denied_resp).unwrap();
-        assert!(String::from_utf8_lossy(&denied_resp).contains("403 Forbidden"));
-        assert_eq!(proxy.schema_breaches(), 1);
+        for spoofed in [
+            &b"CONNECT evil.example:443 HTTP/1.1\r\nHost: evil.example:443\r\n\r\n"[..],
+            &b"GET http://evil.example/steal HTTP/1.1\r\nHost: pay.example\r\n\r\n"[..],
+        ] {
+            let mut unallowed = TcpStream::connect(("127.0.0.1", proxy.port())).unwrap();
+            unallowed.write_all(spoofed).unwrap();
+            let mut denied_resp = Vec::new();
+            unallowed.read_to_end(&mut denied_resp).unwrap();
+            assert!(String::from_utf8_lossy(&denied_resp).contains("403 Forbidden"));
+        }
+        assert_eq!(proxy.schema_breaches(), 2);
     }
 
     proptest::proptest! {

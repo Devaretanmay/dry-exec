@@ -1,8 +1,8 @@
 //! macOS Seatbelt (sandbox_init) kernel isolation primitive.
 
 use crate::error::IsolationError;
-use std::ffi::{CStr, CString};
-use std::path::{Component, Path, PathBuf};
+use std::ffi::CStr;
+use std::path::{Path, PathBuf};
 
 unsafe extern "C" {
     fn sandbox_init(
@@ -92,9 +92,10 @@ pub fn generate_seatbelt_profile(config: &SeatbeltConfig) -> String {
     }
 
     sbpl.push_str(";; Terminal and standard device descriptors\n");
-    sbpl.push_str("(allow file-read-data (literal \"/dev/null\") (literal \"/dev/zero\") (literal \"/dev/urandom\") (literal \"/dev/dtracehelper\"))\n");
-    sbpl.push_str("(allow file-read* (literal \"/dev/null\"))\n");
-    sbpl.push_str("(allow file-read* (literal \"/dev/urandom\"))\n");
+    sbpl.push_str(
+        "(allow file-read-data (literal \"/dev/zero\") (literal \"/dev/dtracehelper\"))\n",
+    );
+    sbpl.push_str("(allow file-read* (literal \"/dev/null\") (literal \"/dev/urandom\"))\n");
     // dyld reads root directory entry during process startup.
     sbpl.push_str("(allow file-read-data (literal \"/\"))\n");
     sbpl.push_str("(allow file-read-metadata)\n");
@@ -110,17 +111,21 @@ pub fn generate_seatbelt_profile(config: &SeatbeltConfig) -> String {
     }
     if config.allow_process_exec {
         for path in &config.allowed_exec_paths {
-            sbpl.push_str(&format!(
-                "(allow file-read* (subpath \"{}\"))\n",
-                escape_sbpl_string(&path.to_string_lossy())
-            ));
+            let covered_by_read = config
+                .allowed_read_paths
+                .iter()
+                .any(|read_root| path.starts_with(read_root));
+            if !covered_by_read {
+                sbpl.push_str(&format!(
+                    "(allow file-read* (subpath \"{}\"))\n",
+                    escape_sbpl_string(&path.to_string_lossy())
+                ));
+            }
         }
         sbpl.push_str("(allow file-read* (literal \"/bin/echo\"))\n");
         sbpl.push_str("(allow file-read* (literal \"/bin/sh\"))\n");
         sbpl.push_str("(allow file-read* (literal \"/usr/bin/python3\"))\n");
     }
-    sbpl.push_str("(allow file-read* (subpath \"/usr/lib\"))\n");
-    sbpl.push_str("(allow file-read* (subpath \"/System/Library\"))\n");
     sbpl.push('\n');
 
     sbpl.push_str(";; Configured writable roots\n");
@@ -147,28 +152,25 @@ pub fn generate_seatbelt_profile(config: &SeatbeltConfig) -> String {
     }
 
     sbpl.push_str(";; Explicit denial of credential and secret locations\n");
-    if let Ok(home) = std::env::var("HOME") {
-        let home = escape_sbpl_string(&home);
-        sbpl.push_str(&format!("(deny file-read* (subpath \"{home}/.ssh\"))\n"));
-        sbpl.push_str(&format!("(deny file-read* (subpath \"{home}/.aws\"))\n"));
-        sbpl.push_str(&format!("(deny file-read* (subpath \"{home}/.gnupg\"))\n"));
-        sbpl.push_str(&format!("(deny file-read* (subpath \"{home}/.docker\"))\n"));
-        sbpl.push_str(&format!("(deny file-read* (subpath \"{home}/.kube\"))\n"));
-        sbpl.push_str(&format!(
-            "(deny file-read* (subpath \"{home}/.config/gcloud\"))\n"
-        ));
+    if let Some(raw_home) = std::env::var_os("HOME").filter(|v| !v.is_empty()) {
+        // Canonicalize `$HOME` so symlinked home roots (e.g. `/var/... -> /private/var/...`) cannot bypass deny rules.
+        let home_path =
+            std::fs::canonicalize(&raw_home).unwrap_or_else(|_| PathBuf::from(&raw_home));
+        let home = escape_sbpl_string(&home_path.to_string_lossy());
+        for rel in [
+            ".ssh",
+            ".aws",
+            ".gnupg",
+            ".docker",
+            ".kube",
+            ".config/gcloud",
+        ] {
+            sbpl.push_str(&format!("(deny file-read* (subpath \"{home}/{rel}\"))\n"));
+        }
         sbpl.push_str(&format!("(deny file-read* (literal \"{home}/.netrc\"))\n"));
     }
 
     sbpl
-}
-
-/// Applies the compiled SBPL Seatbelt profile to the calling process.
-/// This call is irreversible for the process and all child threads/processes.
-pub fn apply_seatbelt_profile(profile: &str) -> Result<(), IsolationError> {
-    let c_profile = CString::new(profile)
-        .map_err(|e| IsolationError::SeatbeltFailure(format!("Invalid CString profile: {e}")))?;
-    apply_seatbelt_profile_cstr(&c_profile)
 }
 
 /// Applies a pre-encoded NUL-terminated SBPL profile without heap-allocating the profile string.
@@ -197,56 +199,9 @@ pub(crate) fn apply_seatbelt_profile_cstr(c_profile: &CStr) -> Result<(), Isolat
 }
 
 fn resolve_macos_path_confidently(raw: &Path) -> Result<PathBuf, IsolationError> {
-    let abs = if raw.is_absolute() {
-        raw.to_path_buf()
-    } else {
-        std::env::current_dir()
-            .map_err(|e| {
-                IsolationError::SeatbeltFailure(format!(
-                    "Unable to resolve relative sandbox path {raw:?}: {e}"
-                ))
-            })?
-            .join(raw)
-    };
-
-    let mut normalized = PathBuf::new();
-    for comp in abs.components() {
-        match comp {
-            Component::Prefix(p) => normalized.push(p.as_os_str()),
-            Component::RootDir => normalized.push(std::path::MAIN_SEPARATOR_STR),
-            Component::CurDir => {}
-            Component::ParentDir => {
-                normalized.pop();
-            }
-            Component::Normal(seg) => normalized.push(seg),
-        }
-    }
-
-    let mut pending = Vec::new();
-    let mut probe = normalized;
-    while !probe.exists() {
-        let Some(name) = probe.file_name().map(|n| n.to_os_string()) else {
-            return Err(IsolationError::SeatbeltFailure(format!(
-                "Sandbox path {raw:?} has no resolvable existing ancestor"
-            )));
-        };
-        pending.push(name);
-        if !probe.pop() {
-            return Err(IsolationError::SeatbeltFailure(format!(
-                "Sandbox path {raw:?} has no resolvable existing ancestor"
-            )));
-        }
-    }
-
-    let mut canonical = std::fs::canonicalize(&probe).map_err(|e| {
-        IsolationError::SeatbeltFailure(format!(
-            "Failed to canonicalize sandbox ancestor {probe:?}: {e}"
-        ))
-    })?;
-    for seg in pending.into_iter().rev() {
-        canonical.push(seg);
-    }
-    Ok(canonical)
+    crate::delta::clone::resolve_path_with_missing_tail(raw).map_err(|e| {
+        IsolationError::SeatbeltFailure(format!("Unable to resolve sandbox path {raw:?}: {e}"))
+    })
 }
 
 /// Validates and canonicalizes a macOS Seatbelt writable root prior to directory creation.

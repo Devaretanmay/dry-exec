@@ -11,17 +11,41 @@ fn ffi_abi_version_capabilities_and_legacy_prefix() {
     assert_eq!(dryexec_abi_version(), DRYEXEC_ABI_VERSION);
     let ver = unsafe { CStr::from_ptr(dryexec_version()) };
     assert_eq!(ver.to_str().unwrap(), "0.1.0");
+    assert_eq!(
+        dryexec_error_code(std::ptr::null()),
+        DryexecStatus::InvalidArgument
+    );
 
     let caps = dryexec_capabilities();
     assert_eq!(caps.abi_version, DRYEXEC_ABI_VERSION);
     assert!(caps.max_security_level as i32 >= DryexecSecurityLevel::Process as i32);
 
-    // Reject oversized / undersized init calls
+    assert_eq!(
+        dryexec_trial_options_init(
+            std::ptr::null_mut(),
+            std::mem::size_of::<DryexecTrialOptions>()
+        ),
+        DryexecStatus::InvalidArgument
+    );
+
+    // Reject oversized / undersized init calls, accept legacy v1 prefix size
     let mut opts = std::mem::MaybeUninit::<DryexecTrialOptions>::uninit();
     assert_eq!(
         dryexec_trial_options_init(opts.as_mut_ptr(), 4),
         DryexecStatus::AbiMismatch
     );
+    let min_v1_size =
+        std::mem::offset_of!(DryexecTrialOptions, max_network_calls) + std::mem::size_of::<u64>();
+    let mut legacy = std::mem::MaybeUninit::<DryexecTrialOptions>::zeroed();
+    assert_eq!(
+        dryexec_trial_options_init(legacy.as_mut_ptr(), min_v1_size),
+        DryexecStatus::Ok
+    );
+    assert_eq!(
+        unsafe { legacy.assume_init() }.struct_size as usize,
+        min_v1_size
+    );
+
     assert_eq!(
         dryexec_trial_options_init(
             opts.as_mut_ptr(),
@@ -69,6 +93,48 @@ fn ffi_workspace_trial_commit_and_header_c99_cpp17_compilation() {
     assert!(!trial.is_null());
     assert_eq!(dryexec_trial_state(trial), DryexecTrialState::PendingReview);
     assert_eq!(std::fs::read_to_string(ws.join("a.txt")).unwrap(), "old");
+
+    // Verify Created-only size/mode semantics and SHA-256 NULL-pointer guard.
+    let mut mod_idx = None;
+    let mut crt_idx = None;
+    for idx in 0..dryexec_trial_fs_mutation_count(trial) {
+        match dryexec_trial_fs_mutation_kind(trial, idx) {
+            DryexecFsMutationKind::Modified => mod_idx = Some(idx),
+            DryexecFsMutationKind::Created => crt_idx = Some(idx),
+            _ => {}
+        }
+    }
+    let mod_idx = mod_idx.expect("modified entry");
+    let crt_idx = crt_idx.expect("created entry");
+    let mut sz = 999u64;
+    assert!(!dryexec_trial_fs_mutation_size(trial, mod_idx, &mut sz));
+    assert_eq!(sz, 0);
+    assert!(dryexec_trial_fs_mutation_size(trial, crt_idx, &mut sz));
+    assert_eq!(sz, 5);
+    assert!(!dryexec_trial_fs_mutation_original_sha256(
+        trial,
+        mod_idx,
+        std::ptr::null_mut()
+    ));
+    assert!(!dryexec_trial_fs_mutation_mutated_sha256(
+        trial,
+        mod_idx,
+        std::ptr::null_mut()
+    ));
+    let mut orig_digest = [0u8; 32];
+    let mut mut_digest = [0u8; 32];
+    assert!(dryexec_trial_fs_mutation_original_sha256(
+        trial,
+        mod_idx,
+        orig_digest.as_mut_ptr()
+    ));
+    assert!(dryexec_trial_fs_mutation_mutated_sha256(
+        trial,
+        mod_idx,
+        mut_digest.as_mut_ptr()
+    ));
+    assert_ne!(orig_digest, mut_digest);
+
     assert_eq!(
         dryexec_trial_commit(trial, DryexecCommitAuthorization::Normal as u32, &mut err),
         DryexecStatus::Ok
@@ -316,6 +382,89 @@ fn ffi_rejects_invalid_inputs_and_zeroes_null_inspection_outputs() {
     let mut out_len = 999usize;
     assert!(dryexec_trial_stdout(std::ptr::null(), &mut out_len).is_null());
     assert_eq!(out_len, 0);
+
+    // Invalid minimum_security_level discriminant, out_trial == NULL, empty workspace_dir,
+    // NULL argv[0], NULL mock_endpoints with count > 0, NULL ep.body with len > 0, NULL rollback/recovery.
+    unsafe {
+        *(&raw mut opts.minimum_security_level as *mut u32) = 99;
+    }
+    assert_eq!(
+        dryexec_trial_run(&opts, &mut trial, &mut err),
+        DryexecStatus::InvalidArgument
+    );
+    dryexec_error_free(err);
+    err = std::ptr::null_mut();
+    opts.minimum_security_level = DryexecSecurityLevel::Process;
+
+    assert_eq!(
+        dryexec_trial_run(&opts, std::ptr::null_mut(), &mut err),
+        DryexecStatus::InvalidArgument
+    );
+    dryexec_error_free(err);
+    err = std::ptr::null_mut();
+
+    let empty_ws = CString::new("").unwrap();
+    opts.workspace_dir = empty_ws.as_ptr();
+    assert_eq!(
+        dryexec_trial_run(&opts, &mut trial, &mut err),
+        DryexecStatus::InvalidArgument
+    );
+    dryexec_error_free(err);
+    err = std::ptr::null_mut();
+    opts.workspace_dir = std::ptr::null();
+
+    let bad_argv: [*const c_char; 1] = [std::ptr::null()];
+    opts.argv = bad_argv.as_ptr();
+    opts.argc = 1;
+    assert_eq!(
+        dryexec_trial_run(&opts, &mut trial, &mut err),
+        DryexecStatus::InvalidArgument
+    );
+    dryexec_error_free(err);
+    err = std::ptr::null_mut();
+    opts.argv = argv.as_ptr();
+    opts.argc = argv.len();
+
+    opts.mock_endpoint_count = 1;
+    assert_eq!(
+        dryexec_trial_run(&opts, &mut trial, &mut err),
+        DryexecStatus::InvalidArgument
+    );
+    dryexec_error_free(err);
+    err = std::ptr::null_mut();
+
+    let null_body_ep = DryexecMockEndpoint {
+        struct_size: std::mem::size_of::<DryexecMockEndpoint>() as u32,
+        method: sh.as_ptr(),
+        path: dash_c.as_ptr(),
+        status_code: 200,
+        body: std::ptr::null(),
+        body_len: 8,
+        content_type: std::ptr::null(),
+        latency_ms: 0,
+        jitter_ms: 0,
+    };
+    opts.mock_endpoints = &null_body_ep;
+    assert_eq!(
+        dryexec_trial_run(&opts, &mut trial, &mut err),
+        DryexecStatus::InvalidArgument
+    );
+    dryexec_error_free(err);
+    err = std::ptr::null_mut();
+
+    assert_eq!(
+        dryexec_trial_rollback(std::ptr::null_mut(), &mut err),
+        DryexecStatus::InvalidArgument
+    );
+    dryexec_error_free(err);
+    err = std::ptr::null_mut();
+
+    assert_eq!(
+        dryexec_recover_workspace_journals(std::ptr::null(), std::ptr::null_mut(), &mut err),
+        DryexecStatus::InvalidArgument
+    );
+    dryexec_error_free(err);
+
     let mut mode = 77u32;
     assert!(!dryexec_trial_fs_mutation_mode(
         std::ptr::null(),
@@ -350,4 +499,118 @@ fn ffi_rejects_invalid_inputs_and_zeroes_null_inspection_outputs() {
     assert_eq!(o_len, 0);
     assert!(m_ptr.is_null());
     assert_eq!(m_len, 0);
+}
+
+#[test]
+fn live_http_proxy_network_getters_and_schema_breaches() {
+    let py = CString::new("/usr/bin/python3").unwrap();
+    let dash_c = CString::new("-c").unwrap();
+    let py_script = CString::new(concat!(
+        "import urllib.request, urllib.error\n",
+        "req = urllib.request.Request('http://example.com/v1/ping', data=b'{\"hello\":1}', method='POST')\n",
+        "resp = urllib.request.urlopen(req)\n",
+        "assert resp.status == 200\n",
+        "assert b'pong' in resp.read()\n",
+        "req2 = urllib.request.Request('http://example.com/v1/missing', method='GET')\n",
+        "try:\n",
+        "    urllib.request.urlopen(req2)\n",
+        "except urllib.error.HTTPError as e:\n",
+        "    assert e.code == 400\n",
+    ))
+    .unwrap();
+    let argv: [*const c_char; 3] = [py.as_ptr(), dash_c.as_ptr(), py_script.as_ptr()];
+
+    let m_method = CString::new("POST").unwrap();
+    let m_path = CString::new("http://example.com/v1/ping").unwrap();
+    let m_ctype = CString::new("application/json").unwrap();
+    let m_body = br#"{"pong":true}"#;
+    let ep = DryexecMockEndpoint {
+        struct_size: std::mem::size_of::<DryexecMockEndpoint>() as u32,
+        method: m_method.as_ptr(),
+        path: m_path.as_ptr(),
+        status_code: 200,
+        body: m_body.as_ptr(),
+        body_len: m_body.len(),
+        content_type: m_ctype.as_ptr(),
+        latency_ms: 0,
+        jitter_ms: 0,
+    };
+
+    let mut opts = std::mem::MaybeUninit::<DryexecTrialOptions>::zeroed();
+    assert_eq!(
+        dryexec_trial_options_init(
+            opts.as_mut_ptr(),
+            std::mem::size_of::<DryexecTrialOptions>(),
+        ),
+        DryexecStatus::Ok
+    );
+    let mut opts = unsafe { opts.assume_init() };
+    opts.argv = argv.as_ptr();
+    opts.argc = argv.len();
+    opts.mock_endpoints = &ep;
+    opts.mock_endpoint_count = 1;
+
+    let mut trial: *mut DryexecTrial = std::ptr::null_mut();
+    let mut err: *mut DryexecError = std::ptr::null_mut();
+    assert_eq!(
+        dryexec_trial_run(&opts, &mut trial, &mut err),
+        DryexecStatus::Ok
+    );
+    assert!(err.is_null());
+    let mut err_len = 0usize;
+    let err_ptr = dryexec_trial_stderr(trial, &mut err_len);
+    let stderr_msg = if err_ptr.is_null() {
+        String::new()
+    } else {
+        String::from_utf8_lossy(unsafe { std::slice::from_raw_parts(err_ptr, err_len) })
+            .into_owned()
+    };
+    assert_eq!(dryexec_trial_exit_code(trial), 0, "stderr={stderr_msg}");
+    assert_eq!(dryexec_trial_network_count(trial), 2);
+    assert_eq!(dryexec_trial_schema_breaches(trial), 1);
+
+    let first_method = unsafe { CStr::from_ptr(dryexec_trial_network_method(trial, 0)) }
+        .to_str()
+        .unwrap();
+    let first_url = unsafe { CStr::from_ptr(dryexec_trial_network_url(trial, 0)) }
+        .to_str()
+        .unwrap();
+    assert_eq!(first_method, "POST");
+    assert_eq!(first_url, "http://example.com/v1/ping");
+    assert_eq!(dryexec_trial_network_response_status(trial, 0), 200);
+
+    let mut req_len = 0usize;
+    let req_ptr = dryexec_trial_network_request_body(trial, 0, &mut req_len);
+    assert!(!req_ptr.is_null());
+    let req_slice = unsafe { std::slice::from_raw_parts(req_ptr, req_len) };
+    assert_eq!(req_slice, br#"{"hello":1}"#);
+
+    let mut resp_len = 0usize;
+    let resp_ptr = dryexec_trial_network_response_body(trial, 0, &mut resp_len);
+    assert!(!resp_ptr.is_null());
+    let resp_slice = unsafe { std::slice::from_raw_parts(resp_ptr, resp_len) };
+    assert_eq!(resp_slice, m_body);
+
+    let second_method = unsafe { CStr::from_ptr(dryexec_trial_network_method(trial, 1)) }
+        .to_str()
+        .unwrap();
+    let second_url = unsafe { CStr::from_ptr(dryexec_trial_network_url(trial, 1)) }
+        .to_str()
+        .unwrap();
+    assert_eq!(second_method, "GET");
+    assert!(second_url.contains("/v1/missing"));
+    assert_eq!(dryexec_trial_network_response_status(trial, 1), 400);
+
+    // Invalid indices and NULL out_len must behave deterministically.
+    assert!(dryexec_trial_network_method(trial, 2).is_null());
+    assert!(dryexec_trial_network_url(trial, 2).is_null());
+    assert_eq!(dryexec_trial_network_response_status(trial, 2), 0);
+    assert!(dryexec_trial_network_request_body(trial, 2, &mut req_len).is_null());
+    assert_eq!(req_len, 0);
+    assert!(!dryexec_trial_network_request_body(trial, 0, std::ptr::null_mut()).is_null());
+    assert!(dryexec_trial_network_response_body(trial, 2, &mut resp_len).is_null());
+    assert_eq!(resp_len, 0);
+    assert!(!dryexec_trial_network_response_body(trial, 0, std::ptr::null_mut()).is_null());
+
+    dryexec_trial_free(trial);
 }

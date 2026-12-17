@@ -1,7 +1,70 @@
 //! Copy-on-write workspace cloning used to materialize ephemeral trials.
 
 use crate::error::DeltaError;
-use std::path::Path;
+use std::path::{Component, Path, PathBuf};
+
+/// Resolve `raw` against real symlinks for existing prefixes while tolerating non-existent tails.
+pub(crate) fn resolve_path_with_missing_tail(raw: &Path) -> std::io::Result<PathBuf> {
+    let abs = if raw.is_absolute() {
+        raw.to_path_buf()
+    } else {
+        std::env::current_dir()?.join(raw)
+    };
+
+    let mut cur = PathBuf::new();
+    let mut still_existing = true;
+    for comp in abs.components() {
+        match comp {
+            Component::Prefix(p) => cur.push(p.as_os_str()),
+            Component::RootDir => cur.push(std::path::MAIN_SEPARATOR_STR),
+            Component::CurDir => {}
+            Component::ParentDir => {
+                if still_existing {
+                    if let Ok(resolved) = std::fs::canonicalize(&cur) {
+                        cur = resolved;
+                    } else {
+                        still_existing = false;
+                    }
+                }
+                cur.pop();
+            }
+            Component::Normal(seg) => {
+                cur.push(seg);
+                if still_existing && std::fs::symlink_metadata(&cur).is_err() {
+                    still_existing = false;
+                }
+            }
+        }
+    }
+
+    if let Ok(resolved) = std::fs::canonicalize(&cur) {
+        return Ok(resolved);
+    }
+
+    let mut pending = Vec::new();
+    let mut probe = cur;
+    while !probe.exists() {
+        let Some(name) = probe.file_name().map(|n| n.to_os_string()) else {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::NotFound,
+                format!("path {raw:?} has no existing ancestor"),
+            ));
+        };
+        pending.push(name);
+        if !probe.pop() {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::NotFound,
+                format!("path {raw:?} has no existing ancestor"),
+            ));
+        }
+    }
+
+    let mut canonical = std::fs::canonicalize(&probe)?;
+    for seg in pending.into_iter().rev() {
+        canonical.push(seg);
+    }
+    Ok(canonical)
+}
 
 /// Reject destinations that overlap the source tree. Removing or cloning into an ancestor or
 /// descendant would otherwise delete the source before the clone starts.
@@ -10,38 +73,24 @@ pub(super) fn reject_overlap(src: &Path, dst: &Path) -> Result<(), DeltaError> {
         return Ok(());
     }
     let src_canonical = std::fs::canonicalize(src).map_err(DeltaError::IoError)?;
-    // Resolve the existing prefix even when several destination parents do not yet exist.
-    // Falling back to a relative lexical path would bypass comparison with canonical src.
-    let absolute_dst = std::path::absolute(dst).map_err(DeltaError::IoError)?;
-    let existing = absolute_dst
-        .ancestors()
-        .find(|path| path.exists())
-        .ok_or_else(|| {
-            DeltaError::ClonefileError("clone destination has no existing ancestor".to_string())
-        })?;
-    let resolved = std::fs::canonicalize(existing)
-        .map_err(DeltaError::IoError)?
-        .join(
-            absolute_dst
-                .strip_prefix(existing)
-                .map_err(|error| DeltaError::ClonefileError(error.to_string()))?,
-        );
-    let mut dst_canonical = std::path::PathBuf::new();
-    for component in resolved.components() {
-        match component {
-            std::path::Component::ParentDir => {
-                dst_canonical.pop();
-            }
-            std::path::Component::CurDir => {}
-            other => dst_canonical.push(other.as_os_str()),
-        }
-    }
+    let dst_canonical = resolve_path_with_missing_tail(dst)
+        .map_err(|e| DeltaError::ClonefileError(e.to_string()))?;
     if dst_canonical.starts_with(&src_canonical) || src_canonical.starts_with(&dst_canonical) {
         return Err(DeltaError::ClonefileError(
             "clone destination overlaps the source tree".to_string(),
         ));
     }
     Ok(())
+}
+
+/// Remove an existing destination path regardless of inode type (dir, file, or symlink).
+pub(super) fn remove_existing_dst(dst: &Path) -> std::io::Result<()> {
+    match std::fs::symlink_metadata(dst) {
+        Ok(meta) if meta.is_dir() && !meta.file_type().is_symlink() => std::fs::remove_dir_all(dst),
+        Ok(_) => std::fs::remove_file(dst),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(err) => Err(err),
+    }
 }
 
 /// Clone a directory tree without materializing a full byte copy where the filesystem supports
@@ -53,14 +102,14 @@ pub fn clone_directory(src: &Path, dst: &Path) -> Result<(), DeltaError> {
 
 #[cfg(target_os = "linux")]
 fn clone_file_fast(src: &Path, dst: &Path, mode: u32) -> std::io::Result<()> {
-    use std::fs::File;
+    use std::fs::{self, File};
     use std::io;
-    use std::os::unix::fs::OpenOptionsExt;
+    use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
     use std::os::unix::io::AsRawFd;
 
     const FICLONE: libc::c_ulong = 0x4004_9409;
     let mut source = File::open(src)?;
-    let mut target = std::fs::OpenOptions::new()
+    let mut target = fs::OpenOptions::new()
         .write(true)
         .create_new(true)
         .mode(mode & 0o7777)
@@ -70,6 +119,7 @@ fn clone_file_fast(src: &Path, dst: &Path, mode: u32) -> std::io::Result<()> {
     if !reflinked {
         io::copy(&mut source, &mut target)?;
     }
+    fs::set_permissions(dst, fs::Permissions::from_mode(mode & 0o7777))?;
     Ok(())
 }
 
@@ -122,9 +172,7 @@ pub fn clone_directory(src: &Path, dst: &Path) -> Result<(), DeltaError> {
     }
     reject_overlap(src, dst)?;
 
-    if fs::symlink_metadata(dst).is_ok() {
-        std::fs::remove_dir_all(dst).map_err(DeltaError::IoError)?;
-    }
+    remove_existing_dst(dst).map_err(DeltaError::IoError)?;
     if let Some(parent) = dst.parent() {
         std::fs::create_dir_all(parent).map_err(DeltaError::IoError)?;
     }

@@ -6,11 +6,12 @@ pub mod lifecycle;
 pub mod recovery;
 pub mod runner;
 
+#[doc(hidden)]
 pub use commit::{CommitFaultStage, CommitHook};
 pub use config::{
     DEFAULT_AUTO_COMMIT_THRESHOLD, DEFAULT_MAX_MUTATED_BYTES, DEFAULT_MAX_NETWORK_CALLS,
-    DEFAULT_STDIO_CAPTURE_BYTES, DEFAULT_TIMEOUT_MS, DEFAULT_TRACKED_MEMORY_BYTES,
-    HostCapabilities, ResourceLimits, SecurityLevel, TrialConfig, probe_capabilities,
+    DEFAULT_STDIO_CAPTURE_BYTES, DEFAULT_TIMEOUT_MS, HostCapabilities, ResourceLimits,
+    SecurityLevel, TrialConfig, probe_capabilities,
 };
 pub use lifecycle::{CommitAuthorization, TrialError, TrialHandle, TrialState, authorize_commit};
 pub use recovery::{

@@ -260,11 +260,24 @@ def test_dry_run_decorator_halts_on_escalation(monkeypatch, tmp_path):
     def settle_balance(amount: int) -> dict:
         return {"settled": amount}
 
+    with pytest.raises(DecisionEscalationError):
+        dry_exec.run(settle_balance, 100, commit=True, workspace_dir=str(workspace))
+
     forced_result = dry_exec.run(
-        settle_balance, 100, commit=True, workspace_dir=str(workspace)
+        settle_balance, 100, commit=True, force=True, workspace_dir=str(workspace)
     )
     assert forced_result.decision is not None
     assert forced_result.decision.noul_trigger is Noul.ESCALATE
+
+
+@REQUIRES_KERNEL_BOUNDARY
+def test_functional_runner_accepts_argv_sequence():
+    """Verify dry_exec.run accepts Sequence[str] argv vectors (used by release wheel smoke check)."""
+    import dry_exec
+
+    argv_delta = dry_exec.run(["/bin/sh", "-c", "echo argv-ok"])
+    assert argv_delta.exit_code == 0
+    assert b"argv-ok" in argv_delta.stdout
 
 
 def test_functional_runner_halts_on_escalation(monkeypatch):

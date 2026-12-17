@@ -5,13 +5,14 @@ module maps the routed receipt onto the type-safe model and enforces escalation 
 entry points. No scoring logic is duplicated here.
 """
 
+from collections.abc import Mapping
 from typing import Any
 
 from dry_exec.exceptions import DecisionEscalationError
 from dry_exec.models import DecisionReceipt, Noul
 
 
-def parse_decision(raw: dict[str, Any] | None) -> DecisionReceipt | None:
+def parse_decision(raw: Mapping[str, Any] | None) -> DecisionReceipt | None:
     """Maps the FFI decision payload onto the type-safe receipt model."""
     if not raw:
         return None

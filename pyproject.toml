@@ -22,17 +22,12 @@ dev = [
     "pytest>=8.0",
     "pytest-asyncio>=0.24",
     "ruff>=0.16",
-    "black>=26.0",
     "mypy>=1.14",
 ]
 
 [tool.pytest.ini_options]
 pythonpath = ["python", "."]
 asyncio_default_fixture_loop_scope = "function"
-
-[tool.black]
-line-length = 88
-target-version = ["py311"]
 
 [tool.ruff]
 line-length = 88

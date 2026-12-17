@@ -97,7 +97,16 @@ jobs:
             cp target/release/libdryexec.dylib "$pkg_dir/lib/"
           fi
           cp target/release/libdryexec.a "$pkg_dir/lib/"
-          sed 's|@PREFIX@|/usr/local|g' crates/dry-exec-c/dryexec.pc.in > "$pkg_dir/lib/pkgconfig/dryexec.pc"
+          c_version=$(sed -n 's/^version = "\(.*\)"/\1/p' crates/dry-exec-c/Cargo.toml | head -n 1)
+          if [ "${{ runner.os }}" = "macOS" ]; then
+            libs_private="-framework Security -lpthread -ldl -lm"
+          else
+            libs_private="-lpthread -ldl -lm"
+          fi
+          sed -e 's|@PREFIX@|/usr/local|g' \
+              -e "s|@VERSION@|${c_version}|g" \
+              -e "s|@LIBS_PRIVATE@|${libs_private}|g" \
+              crates/dry-exec-c/dryexec.pc.in > "$pkg_dir/lib/pkgconfig/dryexec.pc"
           tar -czf "dist/libdryexec-${{ matrix.platform }}.tar.gz" -C dist "libdryexec-${{ matrix.platform }}"
       - name: Upload C Library Artifacts
         uses: actions/upload-artifact@v7.0.2
@@ -167,10 +176,16 @@ jobs:
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@stable
       - name: Publish dry-exec-core
-        run: cargo publish -p dry-exec-core --token ${{ secrets.CARGO_REGISTRY_TOKEN }}
+        env:
+          CARGO_REGISTRY_TOKEN: ${{ secrets.CARGO_REGISTRY_TOKEN }}
+        run: cargo publish -p dry-exec-core
       - name: Wait for Crates.io index propagation
         run: sleep 20
       - name: Publish dry-exec-c
-        run: cargo publish -p dry-exec-c --token ${{ secrets.CARGO_REGISTRY_TOKEN }}
+        env:
+          CARGO_REGISTRY_TOKEN: ${{ secrets.CARGO_REGISTRY_TOKEN }}
+        run: cargo publish -p dry-exec-c
       - name: Publish dry-exec-pyo3
-        run: cargo publish -p dry-exec-pyo3 --token ${{ secrets.CARGO_REGISTRY_TOKEN }}
+        env:
+          CARGO_REGISTRY_TOKEN: ${{ secrets.CARGO_REGISTRY_TOKEN }}
+        run: cargo publish -p dry-exec-pyo3

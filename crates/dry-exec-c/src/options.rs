@@ -64,6 +64,7 @@ pub struct DryexecCapabilities {
     pub has_userns: bool,
     pub has_seatbelt: bool,
     pub max_security_level: DryexecSecurityLevel,
+    pub reserved: [u64; 4],
 }
 
 /// Deterministic mock HTTP route descriptor registered for the isolated network proxy.
@@ -84,6 +85,9 @@ pub struct DryexecMockEndpoint {
 /// Versioned, size-checked configuration passed to `dryexec_trial_run`.
 ///
 /// Always initialize via `dryexec_trial_options_init(&opts, sizeof(opts))` before setting fields.
+/// Note: A `0` value in `timeout_ms`, `max_stdout_bytes`, `max_stderr_bytes`,
+/// `max_workspace_bytes`, `max_processes`, or `enforced_memory_limit_bytes` disables that limit;
+/// `max_capture_bytes == 0` falls back to the 8 MiB default prefix cap.
 #[repr(C)]
 #[derive(Debug, Clone, Copy)]
 pub struct DryexecTrialOptions {
@@ -171,55 +175,20 @@ const MIN_V1_OPTIONS_SIZE: usize =
     std::mem::offset_of!(DryexecTrialOptions, max_network_calls) + std::mem::size_of::<u64>();
 
 fn default_raw_options() -> RawTrialOptions {
-    RawTrialOptions {
-        abi_version: DRYEXEC_ABI_VERSION,
-        struct_size: std::mem::size_of::<RawTrialOptions>() as u32,
-        workspace_dir: std::ptr::null(),
-        argv: std::ptr::null(),
-        argc: 0,
-        max_mutated_bytes: DEFAULT_MAX_MUTATED_BYTES as u64,
-        max_network_calls: DEFAULT_MAX_NETWORK_CALLS as u64,
-        auto_commit_threshold: DEFAULT_AUTO_COMMIT_THRESHOLD,
-        minimum_security_level: DryexecSecurityLevel::Process as u32,
-        rootless: 0,
-        timeout_ms: DEFAULT_TIMEOUT_MS,
-        max_stdout_bytes: DEFAULT_STDIO_CAPTURE_BYTES as u64,
-        max_stderr_bytes: DEFAULT_STDIO_CAPTURE_BYTES as u64,
-        max_workspace_bytes: 0,
-        max_capture_bytes: MAX_DIFF_CAPTURE_BYTES,
-        max_processes: 0,
-        tracked_memory_bytes: 0,
-        enforced_memory_limit_bytes: 0,
-        mock_endpoints: std::ptr::null(),
-        mock_endpoint_count: 0,
-        reserved: [0; 8],
-    }
-}
-
-fn default_options() -> DryexecTrialOptions {
-    DryexecTrialOptions {
-        abi_version: DRYEXEC_ABI_VERSION,
-        struct_size: std::mem::size_of::<DryexecTrialOptions>() as u32,
-        workspace_dir: std::ptr::null(),
-        argv: std::ptr::null(),
-        argc: 0,
-        max_mutated_bytes: DEFAULT_MAX_MUTATED_BYTES as u64,
-        max_network_calls: DEFAULT_MAX_NETWORK_CALLS as u64,
-        auto_commit_threshold: DEFAULT_AUTO_COMMIT_THRESHOLD,
-        minimum_security_level: DryexecSecurityLevel::Process,
-        rootless: false,
-        timeout_ms: DEFAULT_TIMEOUT_MS,
-        max_stdout_bytes: DEFAULT_STDIO_CAPTURE_BYTES as u64,
-        max_stderr_bytes: DEFAULT_STDIO_CAPTURE_BYTES as u64,
-        max_workspace_bytes: 0,
-        max_capture_bytes: MAX_DIFF_CAPTURE_BYTES,
-        max_processes: 0,
-        tracked_memory_bytes: 0,
-        enforced_memory_limit_bytes: 0,
-        mock_endpoints: std::ptr::null(),
-        mock_endpoint_count: 0,
-        reserved: [0; 8],
-    }
+    // SAFETY: All fields are plain pointers/integers/floats; zeroing first ensures every
+    // inter-field padding byte (e.g. after `rootless: u8`) is deterministically initialized.
+    let mut raw: RawTrialOptions = unsafe { std::mem::zeroed() };
+    raw.abi_version = DRYEXEC_ABI_VERSION;
+    raw.struct_size = std::mem::size_of::<RawTrialOptions>() as u32;
+    raw.max_mutated_bytes = DEFAULT_MAX_MUTATED_BYTES as u64;
+    raw.max_network_calls = DEFAULT_MAX_NETWORK_CALLS as u64;
+    raw.auto_commit_threshold = DEFAULT_AUTO_COMMIT_THRESHOLD;
+    raw.minimum_security_level = DryexecSecurityLevel::Process as u32;
+    raw.timeout_ms = DEFAULT_TIMEOUT_MS;
+    raw.max_stdout_bytes = DEFAULT_STDIO_CAPTURE_BYTES as u64;
+    raw.max_stderr_bytes = DEFAULT_STDIO_CAPTURE_BYTES as u64;
+    raw.max_capture_bytes = MAX_DIFF_CAPTURE_BYTES;
+    raw
 }
 
 /// Initialize a `DryexecTrialOptions` buffer (or legacy v1 prefix) with calibrated defaults.
@@ -237,14 +206,13 @@ pub extern "C" fn dryexec_trial_options_init(
     if struct_size != MIN_V1_OPTIONS_SIZE && struct_size != full_size {
         return DryexecStatus::AbiMismatch;
     }
-    let mut defaults = default_options();
-    defaults.abi_version = DRYEXEC_ABI_VERSION;
+    let mut defaults = default_raw_options();
     defaults.struct_size = struct_size as u32;
     // SAFETY: Caller provides at least `struct_size` writable bytes at `opts`, and `struct_size`
-    // is verified to be either `MIN_V1_OPTIONS_SIZE` or `size_of::<DryexecTrialOptions>()`.
+    // matches `MIN_V1_OPTIONS_SIZE` or `size_of::<DryexecTrialOptions>()`.
     unsafe {
         std::ptr::copy_nonoverlapping(
-            (&defaults as *const DryexecTrialOptions).cast::<u8>(),
+            (&defaults as *const RawTrialOptions).cast::<u8>(),
             opts.cast::<u8>(),
             struct_size,
         );
@@ -263,6 +231,7 @@ pub extern "C" fn dryexec_capabilities() -> DryexecCapabilities {
         has_userns: caps.has_userns,
         has_seatbelt: caps.has_seatbelt,
         max_security_level: caps.max_security_level.into(),
+        reserved: [0; 4],
     }
 }
 

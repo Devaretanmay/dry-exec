@@ -16,10 +16,9 @@ mod local {
 
     impl LayaScorer {
         /// Load an already-present checkpoint. No network access or implicit download occurs.
-        pub fn load(model_dir: impl AsRef<Path>) -> anyhow::Result<Self> {
-            Ok(Self {
-                agent: Agent::from_dir(model_dir)?,
-            })
+        pub fn load(model_dir: impl AsRef<Path>) -> Result<Self, String> {
+            let agent = Agent::from_dir(model_dir).map_err(|e| e.to_string())?;
+            Ok(Self { agent })
         }
 
         /// Return calibrated high-risk probability in `[0.0, 1.0]`, or `None` when inference fails.
@@ -36,26 +35,12 @@ mod local {
                 }
             });
 
-            match self.agent.system_one(&state, &questions) {
-                Ok(prediction) => {
-                    let score = prediction
-                        .answer("high_risk")
-                        .and_then(|answer| answer.noul)
-                        .map(|noul| noul.clamp(0.0, 1.0) as f32);
-                    if score.is_none() {
-                        eprintln!(
-                            "local System-One scorer returned no noul probability; retaining deterministic score"
-                        );
-                    }
-                    score
-                }
-                Err(error) => {
-                    eprintln!(
-                        "local System-One inference failed; retaining deterministic score: {error}"
-                    );
-                    None
-                }
-            }
+            self.agent
+                .system_one(&state, &questions)
+                .ok()
+                .and_then(|prediction| prediction.answer("high_risk")?.noul)
+                .filter(|noul| noul.is_finite())
+                .map(|noul| noul.clamp(0.0, 1.0) as f32)
         }
     }
 }

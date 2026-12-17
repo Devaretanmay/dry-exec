@@ -1,12 +1,11 @@
 """LangChain tool wrapper integration for dry-exec ephemeral exploration."""
 
-import asyncio
-import concurrent.futures
 from typing import Any
 
 from pydantic import BaseModel, Field
 
 from dry_exec import Action, DryExecClient, Environment, StateDelta
+from dry_exec._callable import exec_coro_safely
 
 
 class DryExecToolInput(BaseModel):
@@ -50,15 +49,9 @@ class DryExecLangChainTool:
         payload: dict[str, Any],
     ) -> str:
         """Synchronous run interface for LangChain."""
-        coro = self._arun(action_id, target_resource, mutation_type, payload)
-        try:
-            loop = asyncio.get_running_loop()
-        except RuntimeError:
-            loop = None
-        if loop is not None and loop.is_running():
-            with concurrent.futures.ThreadPoolExecutor(max_workers=1) as executor:
-                return executor.submit(asyncio.run, coro).result()
-        return asyncio.run(coro)
+        return exec_coro_safely(
+            self._arun(action_id, target_resource, mutation_type, payload)
+        )
 
     async def _arun(
         self,

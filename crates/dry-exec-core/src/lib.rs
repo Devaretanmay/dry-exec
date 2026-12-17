@@ -34,9 +34,6 @@ pub use isolation::{
 };
 
 #[cfg(target_os = "macos")]
-pub use delta::{apfs_clone_directory, compute_macos_fs_delta};
+pub use delta::apfs_clone_directory;
 #[cfg(target_os = "macos")]
-pub use isolation::{
-    SeatbeltConfig, apply_seatbelt_profile, execute_macos_isolated_process,
-    generate_seatbelt_profile,
-};
+pub use isolation::{SeatbeltConfig, execute_macos_isolated_process, generate_seatbelt_profile};

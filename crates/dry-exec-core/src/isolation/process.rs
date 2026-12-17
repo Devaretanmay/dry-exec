@@ -10,13 +10,45 @@ use crate::isolation::mount::{
 use crate::isolation::namespace::{NamespaceFlags, bring_loopback_up};
 use crate::isolation::seccomp::SeccompFilter;
 use nix::sys::signal::{SaFlags, SigAction, SigHandler, SigSet, Signal, sigaction};
-use nix::sys::wait::{WaitStatus, waitpid};
+use nix::sys::wait::{WaitPidFlag, WaitStatus, waitpid};
 use nix::unistd::Pid;
 use std::net::TcpListener;
 use std::os::unix::io::{AsRawFd, FromRawFd, IntoRawFd, OwnedFd, RawFd};
 use std::sync::atomic::{AtomicI32, Ordering};
 
 const STACK_SIZE: usize = 2 * 1024 * 1024; // 2MB stack for cloned execution layer
+
+fn read_eintr(fd: RawFd, buf: &mut [u8]) -> usize {
+    let mut received = 0usize;
+    while received < buf.len() {
+        // SAFETY: `fd` is open and `buf[received..]` is writable for the remaining length.
+        let n = unsafe {
+            libc::read(
+                fd,
+                buf[received..].as_mut_ptr() as *mut libc::c_void,
+                buf.len() - received,
+            )
+        };
+        if n > 0 {
+            received += n as usize;
+        } else if n < 0 && std::io::Error::last_os_error().kind() == std::io::ErrorKind::Interrupted
+        {
+            continue;
+        } else {
+            break;
+        }
+    }
+    received
+}
+
+fn waitpid_eintr(pid: Pid, options: Option<WaitPidFlag>) -> Result<WaitStatus, nix::errno::Errno> {
+    loop {
+        match waitpid(pid, options) {
+            Err(nix::errno::Errno::EINTR) => continue,
+            other => return other,
+        }
+    }
+}
 
 /// Control-plane protocol byte: execution layer ready for baseline reset.
 const BOUNDARY_READY: u8 = 0x01;
@@ -28,15 +60,8 @@ const BOUNDARY_DONE: u8 = 0x00;
 /// Control-plane protocol byte: boundary breach intercepted; frame carries a `ViolationPacket`.
 const BOUNDARY_VIOLATION: u8 = 0x02;
 
-#[repr(C)]
-#[derive(Debug, Clone, Copy)]
-pub struct ViolationPacket {
-    pub syscall_nr: u32,
-    pub instruction_pointer: u64,
-}
-
-/// Framed boundary breach record: protocol tag byte followed by a `ViolationPacket`.
-const VIOLATION_PACKET_SIZE: usize = std::mem::size_of::<ViolationPacket>();
+/// Framed boundary breach record: protocol tag byte followed by 4-byte LE syscall_nr + 8-byte LE IP.
+const VIOLATION_PACKET_SIZE: usize = 12;
 const VIOLATION_FRAME_SIZE: usize = 1 + VIOLATION_PACKET_SIZE;
 
 // Atomic raw descriptor for the isolated child's SIGSYS handler
@@ -57,22 +82,12 @@ extern "C" fn sigsys_handler(
             (syscall_nr, ip)
         };
 
-        let packet = ViolationPacket {
-            syscall_nr,
-            instruction_pointer: ip,
-        };
-
         let fd = CHILD_SYNC_FD.load(Ordering::Relaxed);
         if fd >= 0 {
             let mut frame = [0u8; VIOLATION_FRAME_SIZE];
             frame[0] = BOUNDARY_VIOLATION;
-            let packet_bytes = unsafe {
-                std::slice::from_raw_parts(
-                    &packet as *const ViolationPacket as *const u8,
-                    VIOLATION_PACKET_SIZE,
-                )
-            };
-            frame[1..].copy_from_slice(packet_bytes);
+            frame[1..5].copy_from_slice(&syscall_nr.to_le_bytes());
+            frame[5..13].copy_from_slice(&ip.to_le_bytes());
             let _ = unsafe { libc::write(fd, frame.as_ptr() as *const libc::c_void, frame.len()) };
         }
         unsafe {
@@ -229,12 +244,19 @@ fn recv_boundary_ready(fd: RawFd) -> (u8, Option<OwnedFd>) {
     };
     let mut control = ControlBuffer([0u8; 64]);
     let mut message: libc::msghdr = unsafe { std::mem::zeroed() };
-    message.msg_iov = &mut iov;
-    message.msg_iovlen = 1;
-    message.msg_control = control.0.as_mut_ptr() as *mut libc::c_void;
-    message.msg_controllen = control.0.len();
+    let received = loop {
+        message.msg_iov = &mut iov;
+        message.msg_iovlen = 1;
+        message.msg_control = control.0.as_mut_ptr() as *mut libc::c_void;
+        message.msg_controllen = control.0.len();
+        message.msg_flags = 0;
 
-    let received = unsafe { libc::recvmsg(fd, &mut message, libc::MSG_CMSG_CLOEXEC) };
+        let n = unsafe { libc::recvmsg(fd, &mut message, libc::MSG_CMSG_CLOEXEC) };
+        if n < 0 && std::io::Error::last_os_error().kind() == std::io::ErrorKind::Interrupted {
+            continue;
+        }
+        break n;
+    };
     if received < 1 {
         return (0, None);
     }
@@ -265,10 +287,13 @@ fn recv_boundary_ready(fd: RawFd) -> (u8, Option<OwnedFd>) {
     (payload[0], forwarded)
 }
 
-/// Terminate and reap an execution layer that cannot complete its boundary handshake.
+/// Terminate and reap an execution layer (and its process group) when its handshake or timeout fails.
 fn terminate_child(pid: Pid) {
-    unsafe { libc::kill(pid.as_raw(), libc::SIGKILL) };
-    let _ = waitpid(pid, None);
+    unsafe {
+        libc::kill(-pid.as_raw(), libc::SIGKILL);
+        libc::kill(pid.as_raw(), libc::SIGKILL);
+    }
+    let _ = waitpid_eintr(pid, None);
 }
 
 /// Wire the isolated network boundary: enable namespace loopback so the mock listener is
@@ -505,6 +530,8 @@ where
         F: FnOnce() -> R + Send + 'static,
         R: Send + 'static,
     {
+        // Put child into its own process group so timeout kills reach descendants even without PID ns.
+        unsafe { libc::setpgid(0, 0) };
         let mut payload = unsafe { Box::from_raw(arg as *mut ChildPayload<F>) };
         let child_fd = payload.child_sock.as_raw_fd();
         CHILD_SYNC_FD.store(child_fd, Ordering::Relaxed);
@@ -526,8 +553,7 @@ where
         // here until the mapping exists; mount(2) needs namespace-local capabilities.
         if rootless {
             let mut map_ack = [0u8; 1];
-            let n = unsafe { libc::read(child_fd, map_ack.as_mut_ptr() as *mut libc::c_void, 1) };
-            if n <= 0 {
+            if read_eintr(child_fd, &mut map_ack) == 0 {
                 unsafe { libc::_exit(1) }
             }
             // Create the mount namespace after uid/gid mapping. A namespace created in the same
@@ -608,8 +634,7 @@ where
 
         // Wait for parent baseline synchronization acknowledgment.
         let mut ack_byte = [0u8; 1];
-        let n = unsafe { libc::read(child_fd, ack_byte.as_mut_ptr() as *mut libc::c_void, 1) };
-        if n <= 0 {
+        if read_eintr(child_fd, &mut ack_byte) == 0 {
             unsafe { libc::_exit(1) }
         }
 
@@ -626,7 +651,7 @@ where
         let _ = unsafe { libc::write(child_fd, done_byte.as_ptr() as *const libc::c_void, 1) };
 
         let mut release_byte = [0u8; 1];
-        let _ = unsafe { libc::read(child_fd, release_byte.as_mut_ptr() as *mut libc::c_void, 1) };
+        let _ = read_eintr(child_fd, &mut release_byte);
 
         unsafe { libc::_exit(0) }
     }
@@ -639,9 +664,7 @@ where
 
     let child_pid = unsafe {
         libc::clone(
-            std::mem::transmute::<*const (), extern "C" fn(*mut libc::c_void) -> libc::c_int>(
-                child_entry_point::<F, R> as *const (),
-            ),
+            child_entry_point::<F, R>,
             stack_top as *mut libc::c_void,
             clone_flags,
             payload_ptr as *mut libc::c_void,
@@ -755,8 +778,14 @@ where
     // Send ACK byte to release child into action execution
     send_control_byte(parent_sock.as_raw_fd(), 1);
 
-    if let Some(limit_ms) = config.timeout_ms.filter(|&ms| ms > 0) {
-        let deadline = std::time::Instant::now() + std::time::Duration::from_millis(limit_ms);
+    let deadline = config.timeout_ms.filter(|&ms| ms > 0).map(|limit_ms| {
+        (
+            limit_ms,
+            std::time::Instant::now() + std::time::Duration::from_millis(limit_ms),
+        )
+    });
+
+    if let Some((limit_ms, deadline)) = deadline {
         loop {
             let remaining = deadline.saturating_duration_since(std::time::Instant::now());
             if remaining.is_zero() {
@@ -796,55 +825,53 @@ where
 
     // Await the completion frame: a boundary breach record or a clean-completion marker
     let mut tag = [0u8; 1];
-    let tag_len = unsafe {
-        libc::read(
-            parent_sock.as_raw_fd(),
-            tag.as_mut_ptr() as *mut libc::c_void,
-            1,
-        )
-    };
+    let tag_len = read_eintr(parent_sock.as_raw_fd(), &mut tag);
 
     if tag_len != 1 {
-        // Execution layer terminated before reporting; decode the raw wait status
-        let wait_status = waitpid(pid, None).map_err(|e| {
+        // Bound waiting on an unexpectedly closed socket by the remaining deadline if configured.
+        if let Some((limit_ms, deadline)) = deadline {
+            loop {
+                match waitpid_eintr(pid, Some(WaitPidFlag::WNOHANG)) {
+                    Ok(WaitStatus::StillAlive) => {
+                        if std::time::Instant::now() >= deadline {
+                            terminate_child(pid);
+                            return Ok((
+                                BoundaryExitStatus::TimedOut {
+                                    timeout_ms: limit_ms,
+                                },
+                                None,
+                            ));
+                        }
+                        std::thread::sleep(std::time::Duration::from_millis(5));
+                    }
+                    Ok(wait_status) => return Ok((decode_wait_status(wait_status), None)),
+                    Err(e) => {
+                        return Err(IsolationError::ProcessFailure(format!(
+                            "waitpid failure on child {child_pid}: {e}"
+                        )));
+                    }
+                }
+            }
+        }
+        let wait_status = waitpid_eintr(pid, None).map_err(|e| {
             IsolationError::ProcessFailure(format!("waitpid failure on child {child_pid}: {e}"))
         })?;
         return Ok((decode_wait_status(wait_status), None));
     }
 
     if tag[0] == BOUNDARY_VIOLATION {
-        let mut packet = ViolationPacket {
-            syscall_nr: 0,
-            instruction_pointer: 0,
-        };
-        let packet_bytes = unsafe {
-            std::slice::from_raw_parts_mut(
-                &mut packet as *mut ViolationPacket as *mut u8,
-                VIOLATION_PACKET_SIZE,
-            )
-        };
+        let mut packet_bytes = [0u8; VIOLATION_PACKET_SIZE];
+        let received = read_eintr(parent_sock.as_raw_fd(), &mut packet_bytes);
 
-        let mut received = 0usize;
-        while received < VIOLATION_PACKET_SIZE {
-            let n = unsafe {
-                libc::read(
-                    parent_sock.as_raw_fd(),
-                    packet_bytes[received..].as_mut_ptr() as *mut libc::c_void,
-                    VIOLATION_PACKET_SIZE - received,
-                )
-            };
-            if n <= 0 {
-                break;
-            }
-            received += n as usize;
-        }
+        let _ = waitpid_eintr(pid, None);
 
-        let _ = waitpid(pid, None);
-
-        let status = if received == VIOLATION_PACKET_SIZE && packet.syscall_nr != 0 {
+        let status = if received == VIOLATION_PACKET_SIZE {
+            let syscall_nr = u32::from_le_bytes(packet_bytes[0..4].try_into().unwrap_or([0; 4]));
+            let instruction_pointer =
+                u64::from_le_bytes(packet_bytes[4..12].try_into().unwrap_or([0; 8]));
             BoundaryExitStatus::SyscallViolation {
-                syscall_nr: packet.syscall_nr,
-                instruction_pointer: packet.instruction_pointer,
+                syscall_nr,
+                instruction_pointer,
             }
         } else {
             BoundaryExitStatus::SyscallViolation {
@@ -861,7 +888,7 @@ where
 
     send_control_byte(parent_sock.as_raw_fd(), 1);
 
-    let wait_status = waitpid(pid, None).map_err(|e| {
+    let wait_status = waitpid_eintr(pid, None).map_err(|e| {
         IsolationError::ProcessFailure(format!("waitpid failure on child {child_pid}: {e}"))
     })?;
 

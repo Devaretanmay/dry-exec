@@ -85,30 +85,31 @@ impl FsMutation {
     /// activation scripts that would trigger post-turn execution outside the isolated boundary.
     pub fn is_deferred_execution_hazard(&self) -> bool {
         let path = self.path();
-        let path_str = path.to_string_lossy();
+        let lower_path = path.to_string_lossy().to_ascii_lowercase();
 
-        if path_str.contains(".git/hooks/") || path_str.ends_with(".git/hooks") {
+        if lower_path.contains(".git/hooks/") || lower_path.ends_with(".git/hooks") {
             return true;
         }
 
         if let Some(file_name) = path.file_name().and_then(|n| n.to_str()) {
-            match file_name {
+            let lower_name = file_name.to_ascii_lowercase();
+            match lower_name.as_str() {
                 ".bashrc" | ".bash_profile" | ".bash_login" | ".profile" | ".zshrc"
                 | ".zprofile" | ".zshenv" | ".zlogin" | ".bash_logout" | ".zlogout" => return true,
                 "sitecustomize.py" | "usercustomize.py" => return true,
                 _ => {}
             }
-            if file_name.ends_with(".pth") {
+            if lower_name.ends_with(".pth") {
                 return true;
             }
         }
 
-        path_str.ends_with("/bin/activate")
-            || path_str.ends_with("/bin/activate.sh")
-            || path_str.ends_with("/bin/activate.csh")
-            || path_str.ends_with("/bin/activate.fish")
-            || path_str.ends_with("/Scripts/activate.bat")
-            || path_str.ends_with("/Scripts/Activate.ps1")
+        lower_path.ends_with("/bin/activate")
+            || lower_path.ends_with("/bin/activate.sh")
+            || lower_path.ends_with("/bin/activate.csh")
+            || lower_path.ends_with("/bin/activate.fish")
+            || lower_path.ends_with("/scripts/activate.bat")
+            || lower_path.ends_with("/scripts/activate.ps1")
     }
 }
 
@@ -149,12 +150,6 @@ pub struct StateDelta {
     pub stderr_truncated: bool,
     /// Exit status returned by the isolated action.
     pub exit_code: i32,
-}
-
-impl StateDelta {
-    pub fn empty() -> Self {
-        Self::default()
-    }
 }
 
 #[cfg(test)]

@@ -140,6 +140,9 @@ typedef struct DryexecMockEndpoint {
  Versioned, size-checked configuration passed to `dryexec_trial_run`.
 
  Always initialize via `dryexec_trial_options_init(&opts, sizeof(opts))` before setting fields.
+ Note: A `0` value in `timeout_ms`, `max_stdout_bytes`, `max_stderr_bytes`,
+ `max_workspace_bytes`, `max_processes`, or `enforced_memory_limit_bytes` disables that limit;
+ `max_capture_bytes == 0` falls back to the 8 MiB default prefix cap.
  */
 typedef struct DryexecTrialOptions {
   uint32_t abi_version;
@@ -175,6 +178,7 @@ typedef struct DryexecCapabilities {
   bool has_userns;
   bool has_seatbelt;
   enum DryexecSecurityLevel max_security_level;
+  uint64_t reserved[4];
 } DryexecCapabilities;
 
 #ifdef __cplusplus

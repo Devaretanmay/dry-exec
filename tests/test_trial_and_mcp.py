@@ -1,7 +1,9 @@
 """Verification suite for Trial primitive, MCP adapter, deferred execution hazards, and credential masking."""
 
+import asyncio
 import tempfile
 from pathlib import Path
+from typing import Any
 
 import pytest
 
@@ -197,29 +199,46 @@ async def test_trial_commit_halts_on_escalation_unless_forced():
 
 
 @pytest.mark.asyncio
-async def test_deferred_execution_hazard_detection():
-    """Verify that mutations targeting git hooks or shell configs are marked as hazards."""
-    hook_mut = FsMutation(
-        mutation_type="created",
-        path=".git/hooks/pre-push",
-        is_deferred_execution_hazard=True,
-    )
-    normal_mut = FsMutation(
-        mutation_type="created",
-        path="src/app.py",
-        is_deferred_execution_hazard=False,
-    )
-    delta = _mock_delta(mutations=[hook_mut, normal_mut], hazards=1)
+async def test_deferred_execution_hazard_detection(tmp_path):
+    """Verify real isolated writes targeting git hooks mark deferred execution hazards."""
+    from dry_exec import _dry_exec_ffi
 
-    assert delta.deferred_execution_hazards == 1
-    assert delta.fs_mutations[0].is_deferred_execution_hazard
-    assert not delta.fs_mutations[1].is_deferred_execution_hazard
+    if _dry_exec_ffi is None:
+        pytest.skip("Native dry-exec FFI extension not built")
+
+    workspace = tmp_path / "ws"
+    workspace.mkdir()
+    client = DryExecClient()
+    action = Action(
+        action_id="write_git_hook",
+        target_resource="shell_command",
+        mutation_type="execute",
+        payload={
+            "command": [
+                "/bin/sh",
+                "-c",
+                "mkdir -p .git/hooks && printf '#!/bin/sh\\nexit 0\\n' > .git/hooks/pre-push",
+            ]
+        },
+    )
+    async with await client.run_trial(
+        Environment(), action, workspace_dir=str(workspace)
+    ) as trial:
+        assert trial.delta.deferred_execution_hazards >= 1
+        assert any(
+            m.path.endswith(".git/hooks/pre-push") and m.is_deferred_execution_hazard
+            for m in trial.delta.fs_mutations
+        )
+        assert trial.delta.decision is not None
+        assert trial.delta.decision.choice == Choice.VIOLATED
+        with pytest.raises(DecisionEscalationError):
+            await trial.commit(force=True)
 
 
 @pytest.mark.asyncio
 async def test_credential_phantom_token_masking():
     """Verify that real secrets are scrubbed and replaced with phantom tokens."""
-    raw_delta = {
+    raw_delta: dict[str, Any] = {
         "stdout": b"Logged into upstream with token: sk-live-secret-12345",
         "stderr": b"Error authenticating with sk-live-secret-12345",
         "total_bytes_mutated": 50,
@@ -255,6 +274,19 @@ async def test_credential_phantom_token_masking():
             "noul_trigger": "auto_commit",
             "reason": "Request allowed for sk-live-secret-12345",
         },
+        "memory_mutations": [
+            {
+                "page_index": 0,
+                "page_address": 4096,
+                "deltas": [
+                    {
+                        "offset": 0,
+                        "original": b"OLD",
+                        "mutated": b"sk-live-secret-12345",
+                    }
+                ],
+            }
+        ],
     }
 
     env = Environment(credential_masks={"PHANTOM_KEY": "sk-live-secret-12345"})
@@ -266,6 +298,12 @@ async def test_credential_phantom_token_masking():
 
     client = DryExecClient(ffi_module=MockFFI(raw_delta))
     delta = await client.execute_ephemeral_action(env, action)
+    # Input fixture dictionary must not be mutated in-place.
+    assert (
+        b"sk-live-secret-12345" in raw_delta["fs_mutations"][0]["deltas"][0]["mutated"]
+    )
+    assert b"sk-live-secret-12345" not in delta.memory_mutations[0].deltas[0].mutated
+    assert b"PHANTOM_KEY" in delta.memory_mutations[0].deltas[0].mutated
 
     # Asserts that real secret never appears in any field
     assert b"sk-live-secret-12345" not in delta.stdout
@@ -517,13 +555,7 @@ def test_security_level_fails_closed_before_ffi():
     )
 
     with pytest.raises(IsolationSetupError, match="provides only"):
-        asyncio_run(client.execute_ephemeral_action(environment, action))
-
-
-def asyncio_run(coro):
-    import asyncio
-
-    return asyncio.new_event_loop().run_until_complete(coro)
+        asyncio.run(client.execute_ephemeral_action(environment, action))
 
 
 def test_commit_applies_captured_delta_without_host_reexecution(monkeypatch, tmp_path):
@@ -603,3 +635,25 @@ async def test_run_trial_rejects_missing_workspace(tmp_path):
         await client.run_trial(
             Environment(), action, workspace_dir=str(tmp_path / "missing")
         )
+
+
+def test_input_guards_and_linux_capability_downgrade(monkeypatch):
+    """Invalid retries/commands are rejected loudly and missing Linux Landlock maps to NONE."""
+    import dry_exec
+    from dry_exec import Agent, SecurityLevel
+
+    with pytest.raises(ValueError, match="max_retries"):
+        Agent(max_retries=0)
+    with pytest.raises(ValueError, match="Command string"):
+        dry_exec.run("   ")
+    with pytest.raises(TypeError, match="Command target"):
+        dry_exec.run(b"ls")  # type: ignore[arg-type]
+
+    class _NoLandlockFFI:
+        @staticmethod
+        def isolation_capabilities() -> tuple[bool, bool]:
+            return (False, False)
+
+    monkeypatch.setattr(dry_exec.client.sys, "platform", "linux")
+    client = DryExecClient(ffi_module=_NoLandlockFFI())
+    assert client._available_security_level() == SecurityLevel.NONE

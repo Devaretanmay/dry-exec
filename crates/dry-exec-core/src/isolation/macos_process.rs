@@ -81,6 +81,22 @@ fn write_all_fd(fd: std::os::unix::io::RawFd, bytes: &[u8]) {
     }
 }
 
+fn waitpid_eintr(pid: libc::pid_t, status: &mut libc::c_int) -> Result<(), IsolationError> {
+    loop {
+        // SAFETY: `pid > 0` and `status` is a valid stack out-pointer.
+        let rc = unsafe { libc::waitpid(pid, status, 0) };
+        if rc >= 0 {
+            return Ok(());
+        }
+        if std::io::Error::last_os_error().kind() != std::io::ErrorKind::Interrupted {
+            return Err(IsolationError::ProcessFailure(format!(
+                "waitpid() failed: errno {}",
+                std::io::Error::last_os_error()
+            )));
+        }
+    }
+}
+
 /// Wait for `pid` to exit up to `timeout_ms` using macOS `kqueue` (`EVFILT_PROC`), killing its
 /// process group on timeout. Returns `Ok(Some(timeout_ms))` on timeout or `Ok(None)` on exit.
 fn wait_with_kqueue_timeout(
@@ -89,14 +105,7 @@ fn wait_with_kqueue_timeout(
     status: &mut libc::c_int,
 ) -> Result<Option<u64>, IsolationError> {
     let Some(limit_ms) = timeout_ms.filter(|&ms| ms > 0) else {
-        // SAFETY: `pid > 0`, `status` is a valid stack out-pointer.
-        let rc = unsafe { libc::waitpid(pid, status, 0) };
-        if rc < 0 {
-            return Err(IsolationError::ProcessFailure(format!(
-                "waitpid() failed: errno {}",
-                std::io::Error::last_os_error()
-            )));
-        }
+        waitpid_eintr(pid, status)?;
         return Ok(None);
     };
 
@@ -131,47 +140,79 @@ fn wait_with_kqueue_timeout(
         data: 0,
         udata: std::ptr::null_mut(),
     };
-    let ts = libc::timespec {
-        tv_sec: i64::try_from(limit_ms / 1000).unwrap_or(i64::MAX),
-        tv_nsec: i64::try_from((limit_ms % 1000) * 1_000_000).unwrap_or(0),
-    };
 
-    // Register & wait for child exit in one syscall. If the child exited before registration,
-    // `kevent` sets `EV_ERROR` with `ESRCH` or returns `> 0` immediately.
-    // SAFETY: `kq`, `&kev`, `&mut out_kev`, and `&ts` are valid stack arguments.
-    let nev = unsafe { libc::kevent(kq, &kev, 1, &mut out_kev, 1, &ts) };
-    // SAFETY: `kq` is no longer needed once `kevent` returns.
+    let deadline = std::time::Instant::now() + std::time::Duration::from_millis(limit_ms);
+    let mut timed_out = false;
+    let mut kevent_err: Option<std::io::Error> = None;
+
+    // Register & wait for child exit in one syscall, retrying EINTR against remaining deadline.
+    let mut registered = false;
+    loop {
+        let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+        let ts = libc::timespec {
+            tv_sec: i64::try_from(remaining.as_secs()).unwrap_or(i64::MAX),
+            tv_nsec: i64::from(remaining.subsec_nanos()),
+        };
+        let changes = if registered {
+            &[] as &[libc::kevent]
+        } else {
+            std::slice::from_ref(&kev)
+        };
+        // SAFETY: Valid kqueue descriptor and stack pointers.
+        let nev = unsafe {
+            libc::kevent(
+                kq,
+                changes.as_ptr(),
+                changes.len() as libc::c_int,
+                &mut out_kev,
+                1,
+                &ts,
+            )
+        };
+        registered = true;
+        if nev > 0 {
+            break;
+        }
+        if nev == 0 {
+            timed_out = true;
+            break;
+        }
+        let err = std::io::Error::last_os_error();
+        if err.kind() == std::io::ErrorKind::Interrupted {
+            continue;
+        }
+        if err.raw_os_error() == Some(libc::ESRCH) {
+            break;
+        }
+        kevent_err = Some(err);
+        break;
+    }
+    // SAFETY: `kq` is no longer needed once monitoring concludes.
     unsafe { libc::close(kq) };
 
-    if nev < 0 {
-        let err = std::io::Error::last_os_error();
-        if err.raw_os_error() != Some(libc::ESRCH) {
-            // SAFETY: Terminate child group cleanly if monitoring failed unexpectedly.
-            unsafe {
-                libc::kill(-pid, libc::SIGKILL);
-                libc::waitpid(pid, status, 0);
-            }
-            return Err(IsolationError::ProcessFailure(format!(
-                "kevent() failed: errno {err}"
-            )));
+    if let Some(err) = kevent_err {
+        // SAFETY: Terminate child group cleanly if monitoring failed unexpectedly.
+        unsafe {
+            libc::kill(-pid, libc::SIGKILL);
+            libc::kill(pid, libc::SIGKILL);
         }
-    } else if nev == 0 {
+        let _ = waitpid_eintr(pid, status);
+        return Err(IsolationError::ProcessFailure(format!(
+            "kevent() failed: errno {err}"
+        )));
+    }
+
+    if timed_out {
         // SAFETY: Timeout elapsed; reap the isolated process group before returning.
         unsafe {
             libc::kill(-pid, libc::SIGKILL);
             libc::kill(pid, libc::SIGKILL);
-            libc::waitpid(pid, status, 0);
         }
+        let _ = waitpid_eintr(pid, status);
         return Ok(Some(limit_ms));
     }
 
-    // SAFETY: Child exited (or `EVFILT_PROC` returned); collect wait status cleanly.
-    if unsafe { libc::waitpid(pid, status, 0) } < 0 {
-        return Err(IsolationError::ProcessFailure(format!(
-            "waitpid() failed: errno {}",
-            std::io::Error::last_os_error()
-        )));
-    }
+    waitpid_eintr(pid, status)?;
     Ok(None)
 }
 
@@ -212,8 +253,8 @@ where
         }
 
         if pid == 0 {
-            if let Err(e) = apply_seatbelt_profile_cstr(&profile_cstr) {
-                write_all_fd(setup_fd, e.to_string().as_bytes());
+            if apply_seatbelt_profile_cstr(&profile_cstr).is_err() {
+                write_all_fd(setup_fd, b"sandbox_init failed in isolated child\n");
                 libc::_exit(126);
             }
             if let Some(ref sc) = scratch_cstr
@@ -229,13 +270,7 @@ where
         } else {
             drop(setup_writer);
             let mut status = 0;
-            let res = libc::waitpid(pid, &mut status, 0);
-            if res < 0 {
-                return Err(IsolationError::ProcessFailure(format!(
-                    "waitpid() failed: errno {}",
-                    std::io::Error::last_os_error()
-                )));
-            }
+            waitpid_eintr(pid, &mut status)?;
             let mut setup_error = String::new();
             setup_reader
                 .read_to_string(&mut setup_error)
@@ -320,19 +355,16 @@ pub fn execute_macos_command_with_limits(
     let scratch_cstr = CString::new(scratch_dir.to_string_lossy().as_bytes()).map_err(|e| {
         IsolationError::ProcessFailure(format!("scratch path contains NUL byte: {e}"))
     })?;
-    let proxy_cstr = proxy_url
-        .map(|url| {
-            CString::new(url).map_err(|e| {
-                IsolationError::ProcessFailure(format!("proxy URL contains NUL byte: {e}"))
-            })
-        })
-        .transpose()?;
+    let resolved_program = resolve_program_on_path(&command[0])?;
     let mut argv_ptrs: Vec<*const libc::c_char> = argv.iter().map(|part| part.as_ptr()).collect();
     argv_ptrs.push(std::ptr::null());
+    let env_entries = build_child_envp(proxy_url)?;
+    let mut envp_ptrs: Vec<*const libc::c_char> =
+        env_entries.iter().map(|entry| entry.as_ptr()).collect();
+    envp_ptrs.push(std::ptr::null());
 
-    // SAFETY: Pipe descriptors, `fork`, Seatbelt installation, and `execvp` follow POSIX fd
-    // ownership discipline; child writes setup diagnostics to `setup_fd` without allocations on the
-    // normal path and terminates via `_exit` on failure.
+    // SAFETY: Pipe descriptors, `fork`, Seatbelt installation, and `execve` follow POSIX
+    // async-signal-safe discipline: `argv`/`envp` and `$PATH` resolution happen in parent.
     unsafe {
         let mut stdout_pipe_fds = [0; 2];
         if libc::pipe(stdout_pipe_fds.as_mut_ptr()) != 0 {
@@ -388,21 +420,11 @@ pub fn execute_macos_command_with_limits(
                 libc::_exit(126);
             }
             libc::close(setup_fd);
-            if let Some(proxy) = &proxy_cstr {
-                for key in [
-                    c"HTTP_PROXY",
-                    c"HTTPS_PROXY",
-                    c"ALL_PROXY",
-                    c"http_proxy",
-                    c"https_proxy",
-                    c"all_proxy",
-                ] {
-                    libc::setenv(key.as_ptr(), proxy.as_ptr(), 1);
-                }
-                libc::setenv(c"NO_PROXY".as_ptr(), c"".as_ptr(), 1);
-            }
-            libc::execvp(argv[0].as_ptr(), argv_ptrs.as_ptr());
-            libc::perror(c"execvp failed".as_ptr());
+            libc::execve(
+                resolved_program.as_ptr(),
+                argv_ptrs.as_ptr(),
+                envp_ptrs.as_ptr(),
+            );
             libc::_exit(127);
         }
 
@@ -418,6 +440,18 @@ pub fn execute_macos_command_with_limits(
 
         let mut status = 0;
         let timed_out_ms = wait_with_kqueue_timeout(pid, limits.timeout_ms, &mut status)?;
+
+        if let Some(ms) = timed_out_ms {
+            drop(stdout_reader);
+            drop(stderr_reader);
+            return Ok(MacosCommandOutcome {
+                status: BoundaryExitStatus::TimedOut { timeout_ms: ms },
+                stdout: Vec::new(),
+                stderr: Vec::new(),
+                stdout_truncated: false,
+                stderr_truncated: false,
+            });
+        }
 
         let (stdout, stdout_truncated) = stdout_reader
             .join()
@@ -441,9 +475,7 @@ pub fn execute_macos_command_with_limits(
             return Err(IsolationError::ProcessFailure(setup_error));
         }
 
-        let exit_status = if let Some(ms) = timed_out_ms {
-            BoundaryExitStatus::TimedOut { timeout_ms: ms }
-        } else if libc::WIFEXITED(status) {
+        let exit_status = if libc::WIFEXITED(status) {
             BoundaryExitStatus::Exited(libc::WEXITSTATUS(status))
         } else if libc::WIFSIGNALED(status) {
             BoundaryExitStatus::Signaled(libc::WTERMSIG(status))
@@ -459,4 +491,64 @@ pub fn execute_macos_command_with_limits(
             stderr_truncated,
         })
     }
+}
+
+fn resolve_program_on_path(program: &str) -> Result<CString, IsolationError> {
+    if !program.contains('/')
+        && let Some(path_var) = std::env::var_os("PATH")
+    {
+        for dir in std::env::split_paths(&path_var) {
+            let candidate = dir.join(program);
+            if let Ok(c_cand) = CString::new(candidate.as_os_str().to_string_lossy().as_bytes()) {
+                // SAFETY: `c_cand` is NUL-terminated.
+                if unsafe { libc::access(c_cand.as_ptr(), libc::X_OK) } == 0 && candidate.is_file()
+                {
+                    return Ok(c_cand);
+                }
+            }
+        }
+    }
+    CString::new(program)
+        .map_err(|e| IsolationError::ProcessFailure(format!("command contains NUL byte: {e}")))
+}
+
+fn build_child_envp(proxy_url: Option<&str>) -> Result<Vec<CString>, IsolationError> {
+    const PROXY_KEYS: [&str; 7] = [
+        "HTTP_PROXY",
+        "HTTPS_PROXY",
+        "ALL_PROXY",
+        "http_proxy",
+        "https_proxy",
+        "all_proxy",
+        "NO_PROXY",
+    ];
+    let mut envp = Vec::new();
+    for (k, v) in std::env::vars_os() {
+        let key_str = k.to_string_lossy();
+        if proxy_url.is_some() && PROXY_KEYS.iter().any(|p| key_str == *p) {
+            continue;
+        }
+        let mut entry = key_str.into_owned();
+        entry.push('=');
+        entry.push_str(&v.to_string_lossy());
+        if let Ok(c_entry) = CString::new(entry) {
+            envp.push(c_entry);
+        }
+    }
+    if let Some(proxy) = proxy_url {
+        for key in [
+            "HTTP_PROXY",
+            "HTTPS_PROXY",
+            "ALL_PROXY",
+            "http_proxy",
+            "https_proxy",
+            "all_proxy",
+        ] {
+            envp.push(CString::new(format!("{key}={proxy}")).map_err(|e| {
+                IsolationError::ProcessFailure(format!("proxy env contains NUL byte: {e}"))
+            })?);
+        }
+        envp.push(CString::new("NO_PROXY=").expect("static C string"));
+    }
+    Ok(envp)
 }

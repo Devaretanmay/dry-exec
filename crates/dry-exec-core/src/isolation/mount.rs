@@ -2,6 +2,8 @@
 
 use crate::error::IsolationError;
 use nix::mount::{MsFlags, mount};
+use std::ffi::OsString;
+use std::os::unix::ffi::OsStringExt;
 use std::path::{Path, PathBuf};
 
 /// Configuration for isolated mount namespaces.
@@ -108,28 +110,27 @@ fn is_pseudo_mount(path: &Path) -> bool {
         .any(|root| path == Path::new(root) || path.starts_with(root))
 }
 
-/// Decode the octal escapes used by `/proc/self/mounts` for spaces and control characters.
+/// Decode the octal escapes used by `/proc/self/mounts` without corrupting multi-byte UTF-8.
 fn decode_mount_path(raw: &str) -> PathBuf {
-    let mut decoded = String::with_capacity(raw.len());
-    let mut chars = raw.chars();
+    let bytes = raw.as_bytes();
+    let mut decoded = Vec::with_capacity(bytes.len());
+    let mut i = 0;
 
-    while let Some(ch) = chars.next() {
-        if ch != '\\' {
-            decoded.push(ch);
+    while i < bytes.len() {
+        if bytes[i] == b'\\'
+            && i + 3 < bytes.len()
+            && let Ok(oct) = std::str::from_utf8(&bytes[i + 1..i + 4])
+            && let Ok(val) = u8::from_str_radix(oct, 8)
+        {
+            decoded.push(val);
+            i += 4;
             continue;
         }
-
-        let digits: String = chars.by_ref().take(3).collect();
-        match u8::from_str_radix(&digits, 8) {
-            Ok(byte) => decoded.push(byte as char),
-            Err(_) => {
-                decoded.push('\\');
-                decoded.push_str(&digits);
-            }
-        }
+        decoded.push(bytes[i]);
+        i += 1;
     }
 
-    PathBuf::from(decoded)
+    PathBuf::from(OsString::from_vec(decoded))
 }
 
 /// Change an existing mount to read-only without touching the underlying superblock.

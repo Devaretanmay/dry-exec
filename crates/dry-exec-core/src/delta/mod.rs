@@ -28,32 +28,22 @@ pub use types::{
 };
 
 #[cfg(target_os = "macos")]
-pub use macos_fs::{
-    apfs_clone_directory, compute_macos_fs_delta, compute_macos_fs_delta_with_limit,
-};
+pub use macos_fs::apfs_clone_directory;
 
 use crate::error::DeltaError;
 use std::path::Path;
 use std::time::Instant;
 
 /// Coordinator responsible for tracking and computing state deltas across boundaries.
+#[derive(Default)]
 pub struct DeltaCoordinator {
     fs_snapshot: Option<FsSnapshot>,
     network_proxy: Option<TransparentProxy>,
 }
 
-impl Default for DeltaCoordinator {
-    fn default() -> Self {
-        Self::new()
-    }
-}
-
 impl DeltaCoordinator {
     pub fn new() -> Self {
-        Self {
-            fs_snapshot: None,
-            network_proxy: None,
-        }
+        Self::default()
     }
 
     /// Snapshot baseline state prior to isolated process execution.
@@ -185,12 +175,23 @@ impl DeltaCoordinator {
         max_capture_bytes: u64,
     ) -> Result<StateDelta, DeltaError> {
         let start = Instant::now();
-        let fs_mutations = if let (Some(base), Some(ephem)) = (baseline_root, ephemeral_root) {
-            compute_macos_fs_delta_with_limit(base, ephem, max_capture_bytes)?
-        } else if let Some(ref snapshot) = self.fs_snapshot {
-            snapshot.compute_delta_at_with_limit(&snapshot.root, max_capture_bytes)?
-        } else {
-            Vec::new()
+        let fs_mutations = match (baseline_root, ephemeral_root) {
+            (Some(base), Some(ephem)) => {
+                FsSnapshot::capture(base)?.compute_delta_at_with_limit(ephem, max_capture_bytes)?
+            }
+            (Some(_), None) | (None, Some(_)) => {
+                return Err(DeltaError::FsDiffError(
+                    "compute_macos_delta_with_limit requires both baseline_root and ephemeral_root"
+                        .to_string(),
+                ));
+            }
+            (None, None) => {
+                if let Some(ref snapshot) = self.fs_snapshot {
+                    snapshot.compute_delta_at_with_limit(&snapshot.root, max_capture_bytes)?
+                } else {
+                    Vec::new()
+                }
+            }
         };
 
         Ok(self.finalize_delta(Vec::new(), fs_mutations, start))
@@ -210,22 +211,25 @@ impl DeltaCoordinator {
         let mut total_bytes = 0usize;
         for page in &memory_mutations {
             for delta in &page.deltas {
-                total_bytes += delta.mutated.len();
+                total_bytes = total_bytes.saturating_add(delta.mutated.len());
             }
         }
         for fs_mut in &fs_mutations {
             match fs_mut {
                 FsMutation::Created { size, .. } => {
-                    total_bytes += usize::try_from(*size).unwrap_or(usize::MAX);
+                    total_bytes =
+                        total_bytes.saturating_add(usize::try_from(*size).unwrap_or(usize::MAX));
                 }
                 FsMutation::Modified {
                     deltas, capture, ..
                 } => {
                     if capture.mutated_size > 0 {
-                        total_bytes += usize::try_from(capture.mutated_size).unwrap_or(usize::MAX);
+                        total_bytes = total_bytes.saturating_add(
+                            usize::try_from(capture.mutated_size).unwrap_or(usize::MAX),
+                        );
                     } else {
                         for d in deltas {
-                            total_bytes += d.mutated.len();
+                            total_bytes = total_bytes.saturating_add(d.mutated.len());
                         }
                     }
                 }
@@ -233,7 +237,7 @@ impl DeltaCoordinator {
             }
         }
         for net_mut in &network_mutations {
-            total_bytes += net_mut.request_body.len();
+            total_bytes = total_bytes.saturating_add(net_mut.request_body.len());
         }
 
         StateDelta {

@@ -4,8 +4,8 @@ set -euo pipefail
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 cd "$ROOT"
 
-echo "==> Building Rust workspace (dry-exec-core, dry-exec-c, dry-exec-pyo3)..."
-cargo build --workspace
+echo "==> Building C library (dry-exec-c)..."
+cargo build -p dry-exec-c
 
 PYTHON_BIN="${PYTHON_BIN:-}"
 if [ -z "$PYTHON_BIN" ]; then

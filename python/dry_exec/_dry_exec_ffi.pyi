@@ -1,7 +1,7 @@
 """Type stub for the compiled Rust PyO3 extension module."""
 
 from collections.abc import Sequence
-from typing import TypedDict
+from typing import Literal, TypedDict
 
 MockEndpointTuple = tuple[str, str, int, dict[str, str], bytes, int, int]
 
@@ -11,13 +11,13 @@ class RawByteDeltaDict(TypedDict):
     mutated: list[int] | bytes
 
 class RawPageMutationDict(TypedDict):
+    page_index: int
     page_address: int
-    original_bytes: list[int] | bytes
-    mutated_bytes: list[int] | bytes
+    deltas: list[RawByteDeltaDict]
 
 class RawFsMutationDict(TypedDict, total=False):
     path: str
-    mutation_type: str
+    mutation_type: Literal["created", "modified", "deleted"]
     mode: int | None
     size: int | None
     deltas: list[RawByteDeltaDict]
@@ -42,7 +42,6 @@ class RawNetworkMutationDict(TypedDict, total=False):
 class RawDecisionDict(TypedDict):
     choice: str
     risk_score: float
-    confidence: float
     reason: str
     noul_trigger: str
 
@@ -76,6 +75,8 @@ class SchemaViolationError(Exception):
 class NativeTrial:
     @property
     def scratch_dir(self) -> str: ...
+    @property
+    def recovery_journal_path(self) -> str | None: ...
     @property
     def state(self) -> str: ...
     def commit(self, force: bool = False) -> None: ...

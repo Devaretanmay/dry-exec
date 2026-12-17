@@ -28,7 +28,7 @@
   - `examples/integrations/`: LangChain tool wrapper.
 - **Static Enforcement, Architecture Tests & CI/CD** (`.github/`, `docker/`, `scripts/`, `tests/`):
   - Rust workspace enforces `#![cfg_attr(not(test), deny(clippy::unwrap_used))]` and `-D warnings`, including optional `--features laya`.
-  - Python SDK enforces `ruff`, `black`, `.venv/bin/mypy` (covering package, examples, and tests), and architectural/contract tests in `tests/test_architecture_and_contracts.py`.
+  - Python SDK enforces `ruff`, `ruff format --check .`, `.venv/bin/mypy` (covering package, examples, and tests), and architectural/contract tests in `tests/test_architecture_and_contracts.py`.
   - GitHub Actions workflows for Linux & macOS linting, `shellcheck`, `cbindgen` drift check, Rust core tests, macOS Seatbelt verification, C/C++ checks, and Linux kernel boundary verification.
 
 ## Linguistic Compliance Directives
@@ -43,6 +43,6 @@ All documentation and implementations must maintain engineering precision withou
 - **C99 & C++17 `libdryexec` Checks**:
   `./scripts/test-c.sh`
 - **Python Typecheck, Lint & Integration Tests**:
-  `.venv/bin/mypy && ruff check . && black --check . && .venv/bin/python -m pytest tests/ -v`
+  `.venv/bin/mypy && ruff check . && ruff format --check . && .venv/bin/python -m pytest tests/ -v`
 - **Containerized Verification Matrix (local Docker)**:
   `./docker/build.sh && docker run --rm --privileged dry-exec-test-harness`

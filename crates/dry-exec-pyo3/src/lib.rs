@@ -20,6 +20,28 @@ use std::path::PathBuf;
 use std::process::Command;
 use std::sync::Arc;
 
+fn send_mock_http_request(port: u16, method: &str, path: &str, body: &str) {
+    if let Ok(mut stream) = std::net::TcpStream::connect(format!("127.0.0.1:{port}")) {
+        let req = format!(
+            "{method} {path} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nConnection: close\r\nContent-Length: {}\r\n\r\n{body}",
+            body.len()
+        );
+        let _ = stream.write_all(req.as_bytes());
+        let mut resp = Vec::new();
+        let _ = stream.read_to_end(&mut resp);
+    }
+}
+
+fn make_syscall_err(py: Python<'_>, syscall_nr: u32, instruction_pointer: u64) -> PyResult<PyErr> {
+    let py_err = SyscallBoundaryError::new_err(format!(
+        "Boundary breach intercepted: code {syscall_nr} at instruction pointer {instruction_pointer:#x}"
+    ));
+    let value = py_err.value(py);
+    value.setattr("syscall_nr", syscall_nr)?;
+    value.setattr("instruction_pointer", instruction_pointer)?;
+    Ok(py_err)
+}
+
 fn map_trial_error(py: Python<'_>, err: dry_exec_core::trial::TrialError) -> PyResult<PyErr> {
     use dry_exec_core::trial::TrialError;
     match err {
@@ -28,15 +50,7 @@ fn map_trial_error(py: Python<'_>, err: dry_exec_core::trial::TrialError) -> PyR
         TrialError::SyscallViolation {
             syscall_nr,
             instruction_pointer,
-        } => {
-            let py_err = SyscallBoundaryError::new_err(format!(
-                "Boundary breach intercepted: code {syscall_nr} at instruction pointer {instruction_pointer:#x}"
-            ));
-            let value = py_err.value(py);
-            value.setattr("syscall_nr", syscall_nr)?;
-            value.setattr("instruction_pointer", instruction_pointer)?;
-            Ok(py_err)
-        }
+        } => make_syscall_err(py, syscall_nr, instruction_pointer),
         TrialError::Timeout { timeout_ms } => Ok(IsolationSetupError::new_err(format!(
             "Execution timed out after {timeout_ms}ms and process tree was terminated"
         ))),
@@ -44,10 +58,36 @@ fn map_trial_error(py: Python<'_>, err: dry_exec_core::trial::TrialError) -> PyR
         TrialError::EscalationRequired(msg)
         | TrialError::WorkspaceConflict(msg)
         | TrialError::InvalidState(msg) => Ok(pyo3::exceptions::PyRuntimeError::new_err(msg)),
-        TrialError::CommitFailed { reason, .. } => {
-            Ok(pyo3::exceptions::PyRuntimeError::new_err(reason))
+        TrialError::CommitFailed {
+            reason,
+            recovery_needed,
+            journal_path,
+        } => {
+            let detail = match journal_path {
+                Some(path) => format!(
+                    "{reason} (recovery_needed={recovery_needed}, recovery_journal_path={})",
+                    path.display()
+                ),
+                None => format!("{reason} (recovery_needed={recovery_needed})"),
+            };
+            Ok(pyo3::exceptions::PyRuntimeError::new_err(detail))
         }
     }
+}
+
+fn validate_thresholds_raw(decision_thresholds: Option<(usize, usize, f32)>) -> Result<(), String> {
+    if let Some((_, _, threshold)) = decision_thresholds
+        && (!threshold.is_finite() || !(0.0..=1.0).contains(&threshold))
+    {
+        return Err(format!(
+            "auto_commit_threshold must be finite and within [0.0, 1.0], got {threshold}"
+        ));
+    }
+    Ok(())
+}
+
+fn validate_thresholds(decision_thresholds: Option<(usize, usize, f32)>) -> PyResult<()> {
+    validate_thresholds_raw(decision_thresholds).map_err(SchemaViolationError::new_err)
 }
 
 #[cfg(target_os = "macos")]
@@ -110,6 +150,13 @@ impl PyNativeTrial {
     }
 
     #[getter]
+    fn recovery_journal_path(&self) -> Option<String> {
+        self.handle
+            .recovery_journal_path()
+            .map(|p| p.to_string_lossy().into_owned())
+    }
+
+    #[getter]
     fn state(&self) -> &'static str {
         match self.handle.state() {
             dry_exec_core::trial::TrialState::Running => "running",
@@ -156,6 +203,7 @@ fn run_core_trial(
     workspace_dir: Option<PathBuf>,
     rootless: bool,
 ) -> PyResult<dry_exec_core::trial::TrialHandle> {
+    validate_thresholds(decision_thresholds)?;
     #[cfg(target_os = "macos")]
     if rootless {
         return Err(IsolationSetupError::new_err(
@@ -211,7 +259,7 @@ fn run_native_trial(
         workspace_dir.map(PathBuf::from),
         rootless,
     )?;
-    let dict = delta_to_pydict(py, handle.delta().clone(), decision_thresholds)?;
+    let dict = delta_to_pydict(py, handle.delta(), handle.decision(), decision_thresholds)?;
     Ok((
         dict,
         PyNativeTrial {
@@ -269,16 +317,24 @@ fn new_temp_capture_file(label: &str) -> Result<tempfile::NamedTempFile, Boundar
 }
 
 #[cfg(target_os = "linux")]
-fn read_capture_file(file: &mut tempfile::NamedTempFile) -> Result<Vec<u8>, BoundaryFailure> {
+fn read_capture_file_bounded(
+    file: &mut tempfile::NamedTempFile,
+    cap: usize,
+) -> Result<(Vec<u8>, bool), BoundaryFailure> {
     use std::io::{Seek, SeekFrom};
     let mut bytes = Vec::new();
     file.as_file()
         .seek(SeekFrom::Start(0))
         .map_err(|e| BoundaryFailure::DeltaComputation(format!("capture seek error: {e}")))?;
     file.as_file()
+        .take(cap.saturating_add(1) as u64)
         .read_to_end(&mut bytes)
         .map_err(|e| BoundaryFailure::DeltaComputation(format!("capture read error: {e}")))?;
-    Ok(bytes)
+    let truncated = bytes.len() > cap;
+    if truncated {
+        bytes.truncate(cap);
+    }
+    Ok((bytes, truncated))
 }
 
 fn new_temp_directory(label: &str) -> Result<tempfile::TempDir, BoundaryFailure> {
@@ -405,10 +461,18 @@ fn execute_isolated_action(
     use dry_exec_core::delta::{NetworkBoundary, TransparentProxy};
 
     validate_action_json(py, &action_json, allowed_targets.as_deref())?;
+    validate_thresholds(decision_thresholds)?;
+    if let Some(argv) = command.as_ref()
+        && argv.is_empty()
+    {
+        return Err(SchemaViolationError::new_err(
+            "command must be non-empty when provided",
+        ));
+    }
     if !trigger_blocked_syscall
         && request_to_trigger.is_none()
         && let Some(workspace) = workspace_root.as_ref()
-        && let Some(argv) = command.as_ref().filter(|vec| !vec.is_empty())
+        && let Some(argv) = command.as_ref()
     {
         let handle = run_core_trial(
             py,
@@ -419,9 +483,9 @@ fn execute_isolated_action(
             Some(PathBuf::from(workspace)),
             rootless,
         )?;
-        let delta = handle.delta().clone();
+        let dict = delta_to_pydict(py, handle.delta(), handle.decision(), decision_thresholds)?;
         let _ = handle.rollback();
-        return delta_to_pydict(py, delta, decision_thresholds);
+        return Ok(dict);
     }
     #[cfg(target_os = "macos")]
     {
@@ -467,10 +531,9 @@ fn execute_isolated_action(
         let command_for_child = command.clone();
 
         let region = if memory_size > 0 {
-            Some(
-                AnonymousMemoryRegion::allocate(memory_size)
-                    .map_err(|e| BoundaryFailure::IsolationSetup(format!("Memory allocation error: {e}")))?,
-            )
+            Some(AnonymousMemoryRegion::allocate(memory_size).map_err(|e| {
+                BoundaryFailure::IsolationSetup(format!("Memory allocation error: {e}"))
+            })?)
         } else {
             None
         };
@@ -501,7 +564,9 @@ fn execute_isolated_action(
             Some(endpoints) => {
                 let schema = build_network_schema(endpoints);
                 let port = TransparentProxy::reserve_loopback_port().map_err(|e| {
-                    BoundaryFailure::IsolationSetup(format!("Network proxy initialization error: {e}"))
+                    BoundaryFailure::IsolationSetup(format!(
+                        "Network proxy initialization error: {e}"
+                    ))
                 })?;
                 Some(NetworkBoundary { port, schema })
             }
@@ -589,9 +654,12 @@ fn execute_isolated_action(
                         // SAFETY: `stdout_fd`, `stderr_fd`, `status_fd` refer to open capture fds
                         // owned by the parent; `ManuallyDrop` avoids closing the descriptors early.
                         unsafe {
-                            let mut out = std::mem::ManuallyDrop::new(std::fs::File::from_raw_fd(stdout_fd));
-                            let mut err = std::mem::ManuallyDrop::new(std::fs::File::from_raw_fd(stderr_fd));
-                            let mut status_file = std::mem::ManuallyDrop::new(std::fs::File::from_raw_fd(status_fd));
+                            let mut out =
+                                std::mem::ManuallyDrop::new(std::fs::File::from_raw_fd(stdout_fd));
+                            let mut err =
+                                std::mem::ManuallyDrop::new(std::fs::File::from_raw_fd(stderr_fd));
+                            let mut status_file =
+                                std::mem::ManuallyDrop::new(std::fs::File::from_raw_fd(status_fd));
                             let _ = out.write_all(&stdout);
                             let _ = err.write_all(&stderr);
                             let _ = write!(&mut *status_file, "{exit_code}");
@@ -607,15 +675,8 @@ fn execute_isolated_action(
                     }
                 } else if let Some((method, path, body)) = request_to_trigger
                     && let Some(port) = proxy_port
-                    && let Ok(mut stream) = std::net::TcpStream::connect(format!("127.0.0.1:{port}"))
                 {
-                    let req = format!(
-                        "{method} {path} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nContent-Length: {}\r\n\r\n{body}",
-                        body.len()
-                    );
-                    let _ = stream.write_all(req.as_bytes());
-                    let mut resp = Vec::new();
-                    let _ = stream.read_to_end(&mut resp);
+                    send_mock_http_request(port, &method, &path, &body);
                 } else if raw_ptr > 0 {
                     let payload = [0xDE, 0xAD, 0xBE, 0xEF];
                     if region_len >= payload.len() {
@@ -639,8 +700,9 @@ fn execute_isolated_action(
             },
         );
 
-        let (status, inspected) = boundary_result
-            .map_err(|e| BoundaryFailure::IsolationSetup(format!("Execution boundary error: {e}")))?;
+        let (status, inspected) = boundary_result.map_err(|e| {
+            BoundaryFailure::IsolationSetup(format!("Execution boundary error: {e}"))
+        })?;
         drop(baseline_guard);
 
         match status {
@@ -654,11 +716,9 @@ fn execute_isolated_action(
             BoundaryExitStatus::Signaled(sig) => Err(BoundaryFailure::IsolationSetup(format!(
                 "Process terminated by signal: {sig}"
             ))),
-            BoundaryExitStatus::TimedOut { timeout_ms } => {
-                Err(BoundaryFailure::IsolationSetup(format!(
-                    "Execution timed out after {timeout_ms}ms and process tree was terminated"
-                )))
-            }
+            BoundaryExitStatus::TimedOut { timeout_ms } => Err(BoundaryFailure::IsolationSetup(
+                format!("Execution timed out after {timeout_ms}ms and process tree was terminated"),
+            )),
             BoundaryExitStatus::Exited(code) => {
                 if code != 0 {
                     return Err(BoundaryFailure::IsolationSetup(format!(
@@ -676,13 +736,18 @@ fn execute_isolated_action(
                         BoundaryFailure::DeltaComputation(format!("Delta computation error: {e}"))
                     })?;
 
-                let stdout_bytes = read_capture_file(&mut stdout_capture)?;
-                let stderr_bytes = read_capture_file(&mut stderr_capture)?;
-                let status_bytes = read_capture_file(&mut status_capture)?;
+                let cap = dry_exec_core::trial::DEFAULT_STDIO_CAPTURE_BYTES;
+                let (stdout_bytes, stdout_truncated) =
+                    read_capture_file_bounded(&mut stdout_capture, cap)?;
+                let (stderr_bytes, stderr_truncated) =
+                    read_capture_file_bounded(&mut stderr_capture, cap)?;
+                let (status_bytes, _) = read_capture_file_bounded(&mut status_capture, 64)?;
 
                 if command.as_ref().is_some_and(|argv| !argv.is_empty()) {
                     delta.stdout = stdout_bytes;
                     delta.stderr = stderr_bytes;
+                    delta.stdout_truncated = stdout_truncated;
+                    delta.stderr_truncated = stderr_truncated;
                     delta.exit_code = String::from_utf8_lossy(&status_bytes)
                         .trim()
                         .parse()
@@ -702,16 +767,22 @@ fn execute_isolated_action(
         };
 
         let mut coordinator = DeltaCoordinator::new();
+        let mut owned_ephemeral: Option<tempfile::TempDir> = None;
         let scratch_dir = if let Some(root) = workspace_root.as_ref() {
             validate_macos_writable_root(std::path::Path::new(root), false)
                 .map_err(|e| BoundaryFailure::IsolationSetup(e.to_string()))?
+        } else if tmpfs_path.is_empty() {
+            let tmp = new_temp_directory("ephemeral")?;
+            let canon = std::fs::canonicalize(tmp.path()).map_err(|e| {
+                BoundaryFailure::IsolationSetup(format!(
+                    "Failed to canonicalize macOS sandbox root {:?}: {e}",
+                    tmp.path()
+                ))
+            })?;
+            owned_ephemeral = Some(tmp);
+            canon
         } else {
-            let raw_tmp = if tmpfs_path.is_empty() {
-                "/private/tmp/dex_ephemeral"
-            } else {
-                &tmpfs_path
-            };
-            validate_macos_writable_root(std::path::Path::new(raw_tmp), true)
+            validate_macos_writable_root(std::path::Path::new(&tmpfs_path), true)
                 .map_err(|e| BoundaryFailure::IsolationSetup(e.to_string()))?
         };
 
@@ -765,21 +836,15 @@ fn execute_isolated_action(
 
         let proxy_url = proxy_port.map(|port| format!("http://127.0.0.1:{port}"));
         let boundary_res = if let Some(argv) = command.as_ref() {
-            execute_macos_command(
-                &scratch_dir,
-                &seatbelt_config,
-                argv,
-                proxy_url.as_deref(),
-            )
-            .map(|(code, stdout, stderr)| (code, Some((stdout, stderr))))
+            execute_macos_command(&scratch_dir, &seatbelt_config, argv, proxy_url.as_deref())
+                .map(|(code, stdout, stderr)| (code, Some((stdout, stderr))))
         } else {
             execute_macos_isolated_process(&scratch_dir, &seatbelt_config, || {
                 if trigger_blocked_syscall {
                     let path = c"/etc/dex_blocked_write.tmp";
                     // SAFETY: Test trigger probes Seatbelt `EPERM` write denial to `/etc`.
-                    let res = unsafe {
-                        libc::open(path.as_ptr(), libc::O_CREAT | libc::O_WRONLY, 0o644)
-                    };
+                    let res =
+                        unsafe { libc::open(path.as_ptr(), libc::O_CREAT | libc::O_WRONLY, 0o644) };
                     if res < 0 {
                         return 126;
                     }
@@ -792,23 +857,17 @@ fn execute_isolated_action(
 
                 if let Some((method, path, body)) = request_to_trigger
                     && let Some(port) = proxy_port
-                    && let Ok(mut stream) = std::net::TcpStream::connect(format!("127.0.0.1:{port}"))
                 {
-                    let req = format!(
-                        "{method} {path} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nContent-Length: {}\r\n\r\n{body}",
-                        body.len()
-                    );
-                    let _ = stream.write_all(req.as_bytes());
-                    let mut resp = Vec::new();
-                    let _ = stream.read_to_end(&mut resp);
+                    send_mock_http_request(port, &method, &path, &body);
                 }
                 0
             })
             .map(|code| (code, None))
         };
 
-        let (status_code, macos_output) = boundary_res
-            .map_err(|e| BoundaryFailure::IsolationSetup(format!("Execution boundary error: {e}")))?;
+        let (status_code, macos_output) = boundary_res.map_err(|e| {
+            BoundaryFailure::IsolationSetup(format!("Execution boundary error: {e}"))
+        })?;
 
         if trigger_blocked_syscall && status_code == 126 {
             return Err(BoundaryFailure::SyscallViolation {
@@ -825,7 +884,10 @@ fn execute_isolated_action(
 
         let mut delta = coordinator
             .compute_macos_delta(Some(baseline_dir.path()), Some(&scratch_dir))
-            .map_err(|e| BoundaryFailure::DeltaComputation(format!("Delta computation error: {e}")))?;
+            .map_err(|e| {
+                BoundaryFailure::DeltaComputation(format!("Delta computation error: {e}"))
+            })?;
+        drop(owned_ephemeral);
 
         if command.is_some() {
             let (stdout, stderr) = macos_output.unwrap_or_default();
@@ -838,15 +900,15 @@ fn execute_isolated_action(
     });
 
     match result {
-        Ok(delta) => delta_to_pydict(py, delta, decision_thresholds),
+        Ok(delta) => delta_to_pydict(py, &delta, None, decision_thresholds),
         Err(failure) => Err(map_boundary_error(py, failure)?),
     }
 }
 
-fn byte_deltas_to_pylist(
-    py: Python<'_>,
-    deltas: Vec<dry_exec_core::delta::ByteDelta>,
-) -> PyResult<Bound<'_, PyList>> {
+fn byte_deltas_to_pylist<'py>(
+    py: Python<'py>,
+    deltas: &[dry_exec_core::delta::ByteDelta],
+) -> PyResult<Bound<'py, PyList>> {
     let deltas_list = PyList::empty(py);
     for d in deltas {
         let d_dict = PyDict::new(py);
@@ -860,23 +922,30 @@ fn byte_deltas_to_pylist(
 
 fn delta_to_pydict(
     py: Python<'_>,
-    delta: dry_exec_core::delta::StateDelta,
+    delta: &dry_exec_core::delta::StateDelta,
+    existing_receipt: Option<&dry_exec_core::decision::DecisionReceipt>,
     decision_thresholds: Option<(usize, usize, f32)>,
 ) -> PyResult<Py<PyAny>> {
     use dry_exec_core::decision::{DeltaSummary, Environment, evaluate};
 
-    // System-One decision layer: the receipt is computed from the scalar summary of the
-    // state delta and the calibrated thresholds, in this single FFI crossing.
-    let decision_environment = decision_thresholds
-        .map(
-            |(max_mutated_bytes, max_network_calls, max_risk_threshold)| Environment {
-                max_mutated_bytes,
-                max_network_calls,
-                max_risk_threshold,
-            },
-        )
-        .unwrap_or_default();
-    let receipt = evaluate(&DeltaSummary::from(&delta), &decision_environment);
+    // System-One decision layer: reuse trial receipt when available, otherwise compute from summary.
+    let computed;
+    let receipt = match existing_receipt {
+        Some(r) => r,
+        None => {
+            let decision_environment = decision_thresholds
+                .map(
+                    |(max_mutated_bytes, max_network_calls, max_risk_threshold)| Environment {
+                        max_mutated_bytes,
+                        max_network_calls,
+                        max_risk_threshold,
+                    },
+                )
+                .unwrap_or_default();
+            computed = evaluate(&DeltaSummary::from(delta), &decision_environment);
+            &computed
+        }
+    };
 
     let dict = PyDict::new(py);
     dict.set_item("total_bytes_mutated", delta.total_bytes_mutated)?;
@@ -895,17 +964,17 @@ fn delta_to_pydict(
     dict.set_item("exit_code", delta.exit_code)?;
 
     let mem_list = PyList::empty(py);
-    for page in delta.memory_mutations {
+    for page in &delta.memory_mutations {
         let page_dict = PyDict::new(py);
         page_dict.set_item("page_index", page.page_index)?;
         page_dict.set_item("page_address", page.page_address)?;
-        page_dict.set_item("deltas", byte_deltas_to_pylist(py, page.deltas)?)?;
+        page_dict.set_item("deltas", byte_deltas_to_pylist(py, &page.deltas)?)?;
         mem_list.append(page_dict)?;
     }
     dict.set_item("memory_mutations", mem_list)?;
 
     let fs_list = PyList::empty(py);
-    for fs_mut in delta.fs_mutations {
+    for fs_mut in &delta.fs_mutations {
         let fs_dict = PyDict::new(py);
         fs_dict.set_item(
             "is_deferred_execution_hazard",
@@ -915,8 +984,8 @@ fn delta_to_pydict(
             dry_exec_core::delta::FsMutation::Created { path, mode, size } => {
                 fs_dict.set_item("mutation_type", "created")?;
                 fs_dict.set_item("path", path.to_string_lossy())?;
-                fs_dict.set_item("mode", mode)?;
-                fs_dict.set_item("size", size)?;
+                fs_dict.set_item("mode", *mode)?;
+                fs_dict.set_item("size", *size)?;
             }
             dry_exec_core::delta::FsMutation::Modified {
                 path,
@@ -955,12 +1024,12 @@ fn delta_to_pydict(
     dict.set_item("fs_mutations", fs_list)?;
 
     let net_list = PyList::empty(py);
-    for net_mut in delta.network_mutations {
+    for net_mut in &delta.network_mutations {
         let net_dict = PyDict::new(py);
-        net_dict.set_item("method", net_mut.method)?;
-        net_dict.set_item("url", net_mut.url)?;
+        net_dict.set_item("method", &net_mut.method)?;
+        net_dict.set_item("url", &net_mut.url)?;
         let h_dict = PyDict::new(py);
-        for (k, v) in net_mut.headers {
+        for (k, v) in &net_mut.headers {
             h_dict.set_item(k, v)?;
         }
         net_dict.set_item("headers", h_dict)?;
@@ -975,7 +1044,7 @@ fn delta_to_pydict(
     decision_dict.set_item("choice", receipt.choice.as_str())?;
     decision_dict.set_item("risk_score", receipt.risk_score.value())?;
     decision_dict.set_item("noul_trigger", receipt.noul_trigger.as_str())?;
-    decision_dict.set_item("reason", receipt.reason)?;
+    decision_dict.set_item("reason", &receipt.reason)?;
     dict.set_item("decision", decision_dict)?;
 
     Ok(dict.into_any().unbind())
@@ -986,15 +1055,7 @@ fn map_boundary_error(py: Python<'_>, failure: BoundaryFailure) -> PyResult<PyEr
         BoundaryFailure::SyscallViolation {
             syscall_nr,
             instruction_pointer,
-        } => {
-            let py_err = SyscallBoundaryError::new_err(format!(
-                "Boundary breach intercepted: code {syscall_nr} at instruction pointer {instruction_pointer:#x}"
-            ));
-            let value = py_err.value(py);
-            value.setattr("syscall_nr", syscall_nr)?;
-            value.setattr("instruction_pointer", instruction_pointer)?;
-            Ok(py_err)
-        }
+        } => make_syscall_err(py, syscall_nr, instruction_pointer),
         BoundaryFailure::DeltaComputation(msg) => Ok(StateDeltaComputationError::new_err(msg)),
         BoundaryFailure::IsolationSetup(msg) => Ok(IsolationSetupError::new_err(msg)),
     }
@@ -1003,17 +1064,8 @@ fn map_boundary_error(py: Python<'_>, failure: BoundaryFailure) -> PyResult<PyEr
 /// Report native isolation capabilities without executing an action.
 #[pyfunction]
 fn isolation_capabilities() -> (bool, bool) {
-    #[cfg(target_os = "linux")]
-    {
-        (
-            dry_exec_core::isolation::landlock_supported(),
-            dry_exec_core::isolation::user_namespace_supported(),
-        )
-    }
-    #[cfg(not(target_os = "linux"))]
-    {
-        (false, false)
-    }
+    let caps = dry_exec_core::trial::probe_capabilities();
+    (caps.has_landlock, caps.has_userns)
 }
 
 /// Clone a directory tree using the platform's copy-on-write primitive.
@@ -1098,5 +1150,25 @@ mod tests {
         let d2 = new_temp_directory("t").expect("dir2");
         assert_ne!(d1.path(), d2.path());
         assert!(d1.path().is_dir());
+    }
+
+    #[test]
+    fn threshold_validation_rejects_non_finite_and_out_of_range() {
+        assert!(validate_thresholds_raw(None).is_ok());
+        assert!(validate_thresholds_raw(Some((1024, 4, 0.0))).is_ok());
+        assert!(validate_thresholds_raw(Some((1024, 4, 1.0))).is_ok());
+        assert!(validate_thresholds_raw(Some((1024, 4, f32::NAN))).is_err());
+        assert!(validate_thresholds_raw(Some((1024, 4, f32::INFINITY))).is_err());
+        assert!(validate_thresholds_raw(Some((1024, 4, -0.1))).is_err());
+        assert!(validate_thresholds_raw(Some((1024, 4, 1.5))).is_err());
+    }
+
+    #[test]
+    fn capabilities_probe_matches_core() {
+        let core = dry_exec_core::trial::probe_capabilities();
+        assert_eq!(
+            isolation_capabilities(),
+            (core.has_landlock, core.has_userns)
+        );
     }
 }

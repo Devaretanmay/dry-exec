@@ -148,6 +148,24 @@ impl SeccompFilter {
             },
         ];
 
+        // Reject x32 ABI syscalls (`__X32_SYSCALL_BIT = 0x4000_0000`) on x86_64 so they cannot
+        // match `AUDIT_ARCH_X86_64` while sidestepping native syscall number checks.
+        #[cfg(target_arch = "x86_64")]
+        {
+            filter.push(libc::sock_filter {
+                code: (libc::BPF_JMP | libc::BPF_JGE | libc::BPF_K) as u16,
+                jt: 0,
+                jf: 1,
+                k: 0x4000_0000,
+            });
+            filter.push(libc::sock_filter {
+                code: (libc::BPF_RET | libc::BPF_K) as u16,
+                jt: 0,
+                jf: 0,
+                k: libc::SECCOMP_RET_KILL_PROCESS,
+            });
+        }
+
         for &syscall_nr in &self.trapped_syscalls {
             let nr = u32::try_from(syscall_nr).map_err(|_| {
                 IsolationError::SeccompFailure(format!(
@@ -260,8 +278,8 @@ mod tests {
         let filter = SeccompFilter::new(SyscallAction::Allow).trap(libc::SYS_socket);
         let program = filter.try_compile_bpf().expect("compile bpf");
 
-        // Architecture check (3) and syscall load (1) precede the trap rule.
-        let trap_jump = &program[4];
+        let prefix_len = if cfg!(target_arch = "x86_64") { 6 } else { 4 };
+        let trap_jump = &program[prefix_len];
         assert_eq!(
             trap_jump.code,
             (libc::BPF_JMP | libc::BPF_JEQ | libc::BPF_K) as u16
@@ -269,7 +287,7 @@ mod tests {
         assert_eq!(trap_jump.k, libc::SYS_socket as u32);
         assert_eq!(trap_jump.jt, 0);
         assert_eq!(trap_jump.jf, 1);
-        assert_eq!(program[5].k, libc::SECCOMP_RET_TRAP);
+        assert_eq!(program[prefix_len + 1].k, libc::SECCOMP_RET_TRAP);
     }
 
     #[test]
@@ -284,9 +302,10 @@ mod tests {
             .allow(libc::SYS_read)
             .allow(libc::SYS_write);
         let prog = valid.try_compile_bpf().expect("2 allowed syscalls compile");
-        // 3 arch check + 1 load + 2 JEQ rules + 1 default RET + 1 ALLOW RET = 8 instructions
-        assert_eq!(prog.len(), 8);
-        assert_eq!(prog[4].jt, 2);
-        assert_eq!(prog[5].jt, 1);
+        let prefix_len = if cfg!(target_arch = "x86_64") { 6 } else { 4 };
+        // arch check (3) + load (1) [+ optional x32 guard (2)] + 2 JEQ rules + default RET + ALLOW RET
+        assert_eq!(prog.len(), prefix_len + 4);
+        assert_eq!(prog[prefix_len].jt, 2);
+        assert_eq!(prog[prefix_len + 1].jt, 1);
     }
 }

@@ -7,6 +7,7 @@
 
 use crate::handles::{DryexecChoice, DryexecFsMutationKind, DryexecNoul, DryexecTrial};
 use dry_exec_core::decision::{Choice, Noul};
+use dry_exec_core::delta::{FsCaptureInfo, FsMutation};
 use std::os::raw::c_char;
 
 fn with_trial<R: Copy>(
@@ -116,7 +117,7 @@ pub extern "C" fn dryexec_trial_deferred_hazards(trial: *const DryexecTrial) -> 
 /// Number of filesystem mutations recorded for this trial (`0` if `trial == NULL`).
 #[unsafe(no_mangle)]
 pub extern "C" fn dryexec_trial_fs_mutation_count(trial: *const DryexecTrial) -> usize {
-    with_trial(trial, 0, |t| t.fs_views.len())
+    with_trial(trial, 0, |t| t.inner.delta().fs_mutations.len())
 }
 
 /// Kind of `fs_mutations[index]` (`Invalid` if out of range or `trial == NULL`).
@@ -126,9 +127,12 @@ pub extern "C" fn dryexec_trial_fs_mutation_kind(
     index: usize,
 ) -> DryexecFsMutationKind {
     with_trial(trial, DryexecFsMutationKind::Invalid, |t| {
-        t.fs_views
-            .get(index)
-            .map_or(DryexecFsMutationKind::Invalid, |v| v.kind)
+        match t.inner.delta().fs_mutations.get(index) {
+            Some(FsMutation::Created { .. }) => DryexecFsMutationKind::Created,
+            Some(FsMutation::Modified { .. }) => DryexecFsMutationKind::Modified,
+            Some(FsMutation::Deleted { .. }) => DryexecFsMutationKind::Deleted,
+            None => DryexecFsMutationKind::Invalid,
+        }
     })
 }
 
@@ -139,9 +143,9 @@ pub extern "C" fn dryexec_trial_fs_mutation_path(
     index: usize,
 ) -> *const c_char {
     with_trial(trial, std::ptr::null(), |t| {
-        t.fs_views
+        t.fs_strings
             .get(index)
-            .map_or(std::ptr::null(), |v| v.path.as_ptr())
+            .map_or(std::ptr::null(), |s| s.path.as_ptr())
     })
 }
 
@@ -152,7 +156,7 @@ pub extern "C" fn dryexec_trial_fs_mutation_is_hazard(
     index: usize,
 ) -> bool {
     with_trial(trial, false, |t| {
-        t.fs_views.get(index).is_some_and(|v| v.is_hazard)
+        t.fs_strings.get(index).is_some_and(|s| s.is_hazard)
     })
 }
 
@@ -165,13 +169,15 @@ pub extern "C" fn dryexec_trial_fs_mutation_mode(
 ) -> bool {
     // SAFETY: `clear_opt` writes only when `out_mode` is non-NULL.
     unsafe { clear_opt(out_mode, 0) };
-    with_trial(trial, false, |t| match t.fs_views.get(index) {
-        Some(v) if v.has_mode => {
-            // SAFETY: Non-NULL check inside `clear_opt`.
-            unsafe { clear_opt(out_mode, v.mode) };
-            true
+    with_trial(trial, false, |t| {
+        match t.inner.delta().fs_mutations.get(index) {
+            Some(FsMutation::Created { mode, .. }) => {
+                // SAFETY: Non-NULL check inside `clear_opt`.
+                unsafe { clear_opt(out_mode, *mode) };
+                true
+            }
+            _ => false,
         }
-        _ => false,
     })
 }
 
@@ -184,13 +190,15 @@ pub extern "C" fn dryexec_trial_fs_mutation_size(
 ) -> bool {
     // SAFETY: `clear_opt` writes only when `out_size` is non-NULL.
     unsafe { clear_opt(out_size, 0) };
-    with_trial(trial, false, |t| match t.fs_views.get(index) {
-        Some(v) if v.has_size => {
-            // SAFETY: Non-NULL check inside `clear_opt`.
-            unsafe { clear_opt(out_size, v.size) };
-            true
+    with_trial(trial, false, |t| {
+        match t.inner.delta().fs_mutations.get(index) {
+            Some(FsMutation::Created { size, .. }) => {
+                // SAFETY: Non-NULL check inside `clear_opt`.
+                unsafe { clear_opt(out_size, *size) };
+                true
+            }
+            _ => false,
         }
-        _ => false,
     })
 }
 
@@ -201,10 +209,12 @@ pub extern "C" fn dryexec_trial_fs_mutation_original_size(
     index: usize,
 ) -> u64 {
     with_trial(trial, 0, |t| {
-        t.fs_views
+        t.inner
+            .delta()
+            .fs_mutations
             .get(index)
-            .filter(|v| v.has_capture)
-            .map_or(0, |v| v.capture.original_size)
+            .and_then(FsMutation::capture_info)
+            .map_or(0, |c| c.original_size)
     })
 }
 
@@ -214,10 +224,12 @@ pub extern "C" fn dryexec_trial_fs_mutation_mutated_size(
     trial: *const DryexecTrial,
     index: usize,
 ) -> u64 {
-    with_trial(trial, 0, |t| match t.fs_views.get(index) {
-        Some(v) if v.has_capture => v.capture.mutated_size,
-        Some(v) if v.has_size => v.size,
-        _ => 0,
+    with_trial(trial, 0, |t| {
+        match t.inner.delta().fs_mutations.get(index) {
+            Some(FsMutation::Modified { capture, .. }) => capture.mutated_size,
+            Some(FsMutation::Created { size, .. }) => *size,
+            _ => 0,
+        }
     })
 }
 
@@ -228,10 +240,12 @@ pub extern "C" fn dryexec_trial_fs_mutation_captured_original_bytes(
     index: usize,
 ) -> usize {
     with_trial(trial, 0, |t| {
-        t.fs_views
+        t.inner
+            .delta()
+            .fs_mutations
             .get(index)
-            .filter(|v| v.has_capture)
-            .map_or(0, |v| v.capture.captured_original_bytes)
+            .and_then(FsMutation::capture_info)
+            .map_or(0, |c| c.captured_original_bytes)
     })
 }
 
@@ -242,10 +256,12 @@ pub extern "C" fn dryexec_trial_fs_mutation_captured_mutated_bytes(
     index: usize,
 ) -> usize {
     with_trial(trial, 0, |t| {
-        t.fs_views
+        t.inner
+            .delta()
+            .fs_mutations
             .get(index)
-            .filter(|v| v.has_capture)
-            .map_or(0, |v| v.capture.captured_mutated_bytes)
+            .and_then(FsMutation::capture_info)
+            .map_or(0, |c| c.captured_mutated_bytes)
     })
 }
 
@@ -256,10 +272,12 @@ pub extern "C" fn dryexec_trial_fs_mutation_capture_complete(
     index: usize,
 ) -> bool {
     with_trial(trial, false, |t| {
-        t.fs_views
+        t.inner
+            .delta()
+            .fs_mutations
             .get(index)
-            .filter(|v| v.has_capture)
-            .is_some_and(|v| v.capture.capture_complete)
+            .and_then(FsMutation::capture_info)
+            .is_some_and(|c| c.capture_complete)
     })
 }
 
@@ -270,10 +288,40 @@ pub extern "C" fn dryexec_trial_fs_mutation_is_truncated(
     index: usize,
 ) -> bool {
     with_trial(trial, false, |t| {
-        t.fs_views
+        t.inner
+            .delta()
+            .fs_mutations
             .get(index)
-            .filter(|v| v.has_capture)
-            .is_some_and(|v| v.capture.truncated)
+            .and_then(FsMutation::capture_info)
+            .is_some_and(|c| c.truncated)
+    })
+}
+
+fn copy_mutation_sha256(
+    trial: *const DryexecTrial,
+    index: usize,
+    out_sha256: *mut u8,
+    select: impl FnOnce(&FsCaptureInfo) -> Option<[u8; 32]>,
+) -> bool {
+    if out_sha256.is_null() {
+        return false;
+    }
+    with_trial(trial, false, |t| {
+        let Some(digest) = t
+            .inner
+            .delta()
+            .fs_mutations
+            .get(index)
+            .and_then(FsMutation::capture_info)
+            .and_then(select)
+        else {
+            return false;
+        };
+        // SAFETY: Non-NULL check above guarantees caller provided a 32-byte writable buffer.
+        unsafe {
+            std::ptr::copy_nonoverlapping(digest.as_ptr(), out_sha256, 32);
+        }
+        true
     })
 }
 
@@ -284,25 +332,7 @@ pub extern "C" fn dryexec_trial_fs_mutation_original_sha256(
     index: usize,
     out_sha256: *mut u8,
 ) -> bool {
-    with_trial(trial, false, |t| {
-        match t
-            .fs_views
-            .get(index)
-            .filter(|v| v.has_capture)
-            .and_then(|v| v.capture.original_sha256)
-        {
-            Some(digest) => {
-                if !out_sha256.is_null() {
-                    // SAFETY: Caller supplies a 32-byte writable buffer at `out_sha256`.
-                    unsafe {
-                        std::ptr::copy_nonoverlapping(digest.as_ptr(), out_sha256, 32);
-                    }
-                }
-                true
-            }
-            None => false,
-        }
-    })
+    copy_mutation_sha256(trial, index, out_sha256, |c| c.original_sha256)
 }
 
 /// Copy the 32-byte full-file mutated SHA-256 digest into `out_sha256` if available.
@@ -312,25 +342,7 @@ pub extern "C" fn dryexec_trial_fs_mutation_mutated_sha256(
     index: usize,
     out_sha256: *mut u8,
 ) -> bool {
-    with_trial(trial, false, |t| {
-        match t
-            .fs_views
-            .get(index)
-            .filter(|v| v.has_capture)
-            .and_then(|v| v.capture.mutated_sha256)
-        {
-            Some(digest) => {
-                if !out_sha256.is_null() {
-                    // SAFETY: Caller supplies a 32-byte writable buffer at `out_sha256`.
-                    unsafe {
-                        std::ptr::copy_nonoverlapping(digest.as_ptr(), out_sha256, 32);
-                    }
-                }
-                true
-            }
-            None => false,
-        }
-    })
+    copy_mutation_sha256(trial, index, out_sha256, |c| c.mutated_sha256)
 }
 
 /// Number of captured byte-delta windows for `fs_mutations[fs_index]` (`0` if out of range).
@@ -340,7 +352,10 @@ pub extern "C" fn dryexec_trial_fs_mutation_delta_count(
     fs_index: usize,
 ) -> usize {
     with_trial(trial, 0, |t| {
-        t.fs_views.get(fs_index).map_or(0, |v| v.deltas.len())
+        match t.inner.delta().fs_mutations.get(fs_index) {
+            Some(FsMutation::Modified { deltas, .. }) => deltas.len(),
+            _ => 0,
+        }
     })
 }
 
@@ -367,11 +382,11 @@ pub extern "C" fn dryexec_trial_fs_mutation_delta(
     }
 
     with_trial(trial, false, |t| {
-        let Some(delta) = t
-            .fs_views
-            .get(fs_index)
-            .and_then(|v| v.deltas.get(delta_index))
+        let Some(FsMutation::Modified { deltas, .. }) = t.inner.delta().fs_mutations.get(fs_index)
         else {
+            return false;
+        };
+        let Some(delta) = deltas.get(delta_index) else {
             return false;
         };
 
@@ -391,7 +406,7 @@ pub extern "C" fn dryexec_trial_fs_mutation_delta(
 /// Number of outbound network requests recorded by the transparent proxy (`0` if `trial == NULL`).
 #[unsafe(no_mangle)]
 pub extern "C" fn dryexec_trial_network_count(trial: *const DryexecTrial) -> usize {
-    with_trial(trial, 0, |t| t.net_views.len())
+    with_trial(trial, 0, |t| t.inner.delta().network_mutations.len())
 }
 
 /// Borrowed HTTP method for `network_mutations[index]`, or NULL if out of range.
@@ -401,7 +416,7 @@ pub extern "C" fn dryexec_trial_network_method(
     index: usize,
 ) -> *const c_char {
     with_trial(trial, std::ptr::null(), |t| {
-        t.net_views
+        t.net_strings
             .get(index)
             .map_or(std::ptr::null(), |n| n.method.as_ptr())
     })
@@ -414,7 +429,7 @@ pub extern "C" fn dryexec_trial_network_url(
     index: usize,
 ) -> *const c_char {
     with_trial(trial, std::ptr::null(), |t| {
-        t.net_views
+        t.net_strings
             .get(index)
             .map_or(std::ptr::null(), |n| n.url.as_ptr())
     })
@@ -427,7 +442,11 @@ pub extern "C" fn dryexec_trial_network_response_status(
     index: usize,
 ) -> u16 {
     with_trial(trial, 0, |t| {
-        t.net_views.get(index).map_or(0, |n| n.response_status)
+        t.inner
+            .delta()
+            .network_mutations
+            .get(index)
+            .map_or(0, |n| n.response_status)
     })
 }
 
@@ -439,7 +458,7 @@ pub extern "C" fn dryexec_trial_network_request_body(
     out_len: *mut usize,
 ) -> *const u8 {
     with_trial(trial, borrowed_bytes(&[], out_len), |t| {
-        match t.net_views.get(index) {
+        match t.inner.delta().network_mutations.get(index) {
             Some(v) => borrowed_bytes(&v.request_body, out_len),
             None => borrowed_bytes(&[], out_len),
         }
@@ -454,7 +473,7 @@ pub extern "C" fn dryexec_trial_network_response_body(
     out_len: *mut usize,
 ) -> *const u8 {
     with_trial(trial, borrowed_bytes(&[], out_len), |t| {
-        match t.net_views.get(index) {
+        match t.inner.delta().network_mutations.get(index) {
             Some(v) => borrowed_bytes(&v.response_body, out_len),
             None => borrowed_bytes(&[], out_len),
         }

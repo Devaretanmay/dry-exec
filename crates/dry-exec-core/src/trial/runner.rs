@@ -5,11 +5,36 @@ use crate::delta::digest::sha256_file;
 use crate::delta::{DeltaCoordinator, FsMutation, FsSnapshot, StateDelta, clone_directory};
 use crate::error::BoundaryExitStatus;
 use crate::trial::config::{SecurityLevel, TrialConfig, probe_capabilities};
-use crate::trial::lifecycle::{TrialError, TrialHandle};
+use crate::trial::lifecycle::{TrialError, TrialHandle, remove_tempdir_tolerant};
 use std::collections::HashMap;
 use std::fs;
 use std::path::Path;
 use tempfile::TempDir;
+
+struct TolerantTempDir(Option<TempDir>);
+
+impl TolerantTempDir {
+    fn new(dir: TempDir) -> Self {
+        Self(Some(dir))
+    }
+
+    fn path(&self) -> &Path {
+        // SAFETY invariant: `self.0` is always `Some` until `into_inner` or `Drop`.
+        self.0.as_ref().map(TempDir::path).unwrap_or(Path::new(""))
+    }
+
+    fn into_inner(mut self) -> Option<TempDir> {
+        self.0.take()
+    }
+}
+
+impl Drop for TolerantTempDir {
+    fn drop(&mut self) {
+        if let Some(dir) = self.0.take() {
+            remove_tempdir_tolerant(dir);
+        }
+    }
+}
 
 /// Execute a workspace trial end-to-end under kernel isolation without applying changes to `workspace_dir`.
 pub fn run_workspace_trial(config: &TrialConfig) -> Result<TrialHandle, TrialError> {
@@ -18,12 +43,20 @@ pub fn run_workspace_trial(config: &TrialConfig) -> Result<TrialHandle, TrialErr
             "argv must contain at least the executable program".to_string(),
         ));
     }
+    if !config.auto_commit_threshold.is_finite()
+        || !(0.0..=1.0).contains(&config.auto_commit_threshold)
+    {
+        return Err(TrialError::InvalidArgument(format!(
+            "auto_commit_threshold must be finite and within [0.0, 1.0], got {}",
+            config.auto_commit_threshold
+        )));
+    }
 
     assert_security_level(config.minimum_security_level)?;
 
-    let trial_root = TempDir::new().map_err(|e| {
+    let trial_root = TolerantTempDir::new(TempDir::new().map_err(|e| {
         TrialError::IsolationSetup(format!("Failed to allocate trial scratch directory: {e}"))
-    })?;
+    })?);
     let scratch_dir = trial_root.path().join("workspace");
     let ephemeral_dir = trial_root.path().join("ephemeral");
     fs::create_dir_all(&ephemeral_dir).map_err(|e| {
@@ -71,9 +104,9 @@ pub fn run_workspace_trial(config: &TrialConfig) -> Result<TrialHandle, TrialErr
 
     let mut baseline_hashes = HashMap::new();
     let baseline_capture = if let Some(ref ws) = canonical_workspace {
-        let dir = TempDir::new().map_err(|e| {
+        let dir = TolerantTempDir::new(TempDir::new().map_err(|e| {
             TrialError::IsolationSetup(format!("Failed allocating baseline workspace dir: {e}"))
-        })?;
+        })?);
         clone_directory(&scratch_dir, dir.path()).map_err(|e| {
             TrialError::DeltaComputation(format!("Workspace baseline clone failed: {e}"))
         })?;
@@ -128,13 +161,18 @@ pub fn run_workspace_trial(config: &TrialConfig) -> Result<TrialHandle, TrialErr
     let env = config.decision_environment();
     let summary = crate::decision::DeltaSummary::from_state_delta(&delta);
     let receipt = evaluate(&summary, &env);
+    let Some(owned_root) = trial_root.into_inner() else {
+        return Err(TrialError::IsolationSetup(
+            "Internal error: missing trial scratch directory".to_string(),
+        ));
+    };
 
     Ok(TrialHandle::new(
         delta,
         Some(receipt),
         canonical_workspace,
         scratch_dir,
-        trial_root,
+        owned_root,
         baseline_snapshot,
         baseline_hashes,
     ))
@@ -153,11 +191,13 @@ fn assert_security_level(required: SecurityLevel) -> Result<(), TrialError> {
 }
 
 fn directory_byte_size(root: &Path) -> std::io::Result<u64> {
+    let entries = match fs::read_dir(root) {
+        Ok(entries) => entries,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(0),
+        Err(err) => return Err(err),
+    };
     let mut total = 0u64;
-    if !root.exists() {
-        return Ok(0);
-    }
-    for entry in fs::read_dir(root)? {
+    for entry in entries {
         let entry = entry?;
         let meta = fs::symlink_metadata(entry.path())?;
         if meta.file_type().is_symlink() {
@@ -189,21 +229,13 @@ fn execute_isolated_on_platform(
     let ephemeral_canonical = validate_macos_writable_root(ephemeral_dir, true)
         .map_err(|e| TrialError::IsolationSetup(e.to_string()))?;
 
-    let owned_baseline;
-    let baseline_path = match existing_baseline {
-        Some(path) => path,
-        None => {
-            owned_baseline = TempDir::new().map_err(|e| {
-                TrialError::IsolationSetup(format!("Failed creating baseline snapshot dir: {e}"))
-            })?;
-            clone_directory(&scratch_canonical, owned_baseline.path()).map_err(|e| {
-                TrialError::DeltaComputation(format!("Filesystem baseline snapshot failed: {e}"))
-            })?;
-            owned_baseline.path()
-        }
-    };
-
     let mut coordinator = DeltaCoordinator::new();
+    match existing_baseline {
+        Some(path) => coordinator
+            .snapshot_baseline(Some(path))
+            .map_err(|e| TrialError::DeltaComputation(e.to_string()))?,
+        None => coordinator.snapshot_empty(&scratch_canonical),
+    }
     let proxy_port = if let Some(ref schema) = config.mock_endpoints {
         Some(
             coordinator
@@ -264,8 +296,9 @@ fn execute_isolated_on_platform(
         ))),
         BoundaryExitStatus::Exited(code) => {
             let mut delta = coordinator
-                .compute_macos_delta_with_limit(
-                    Some(baseline_path),
+                .compute_full_delta_with_limit(
+                    0,
+                    None,
                     Some(&scratch_canonical),
                     config.limits.max_capture_bytes,
                 )
@@ -281,45 +314,37 @@ fn execute_isolated_on_platform(
 }
 
 #[cfg(target_os = "linux")]
-fn read_bounded_and_unlink(
+fn read_bounded_capture(
     file: &mut tempfile::NamedTempFile,
     cap: Option<usize>,
 ) -> Result<(Vec<u8>, bool), TrialError> {
     use std::io::{Read, Seek, SeekFrom};
-    let mut out = Vec::new();
-    let mut truncated = false;
     file.as_file()
         .seek(SeekFrom::Start(0))
         .map_err(|e| TrialError::DeltaComputation(format!("Failed rewinding capture file: {e}")))?;
-    let mut buf = [0u8; 8192];
-    loop {
-        match file.as_file().read(&mut buf) {
-            Ok(0) => break,
-            Err(err) if err.kind() == std::io::ErrorKind::Interrupted => continue,
-            Err(err) => {
-                return Err(TrialError::DeltaComputation(format!(
-                    "Failed reading capture file: {err}"
-                )));
+    let mut out = Vec::new();
+    match cap {
+        Some(limit) => {
+            let read_cap = limit.saturating_add(1) as u64;
+            file.as_file()
+                .take(read_cap)
+                .read_to_end(&mut out)
+                .map_err(|e| {
+                    TrialError::DeltaComputation(format!("Failed reading capture file: {e}"))
+                })?;
+            let truncated = out.len() > limit;
+            if truncated {
+                out.truncate(limit);
             }
-            Ok(n) => match cap {
-                Some(limit) => {
-                    if out.len() < limit {
-                        let take = (limit - out.len()).min(n);
-                        out.extend_from_slice(&buf[..take]);
-                        if take < n {
-                            truncated = true;
-                            break;
-                        }
-                    } else {
-                        truncated = true;
-                        break;
-                    }
-                }
-                None => out.extend_from_slice(&buf[..n]),
-            },
+            Ok((out, truncated))
+        }
+        None => {
+            file.as_file().read_to_end(&mut out).map_err(|e| {
+                TrialError::DeltaComputation(format!("Failed reading capture file: {e}"))
+            })?;
+            Ok((out, false))
         }
     }
-    Ok((out, truncated))
 }
 
 #[cfg(target_os = "linux")]
@@ -368,24 +393,13 @@ fn execute_isolated_on_platform(
         None
     };
 
-    let owned_baseline;
-    let baseline_path = match existing_baseline {
-        Some(path) => path,
-        None => {
-            owned_baseline = TempDir::new().map_err(|e| {
-                TrialError::IsolationSetup(format!("Failed creating baseline snapshot dir: {e}"))
-            })?;
-            clone_directory(scratch_dir, owned_baseline.path()).map_err(|e| {
-                TrialError::DeltaComputation(format!("Workspace baseline clone failed: {e}"))
-            })?;
-            owned_baseline.path()
-        }
-    };
-
     let mut coordinator = DeltaCoordinator::new();
-    coordinator
-        .snapshot_baseline(Some(baseline_path))
-        .map_err(|e| TrialError::DeltaComputation(e.to_string()))?;
+    match existing_baseline {
+        Some(path) => coordinator
+            .snapshot_baseline(Some(path))
+            .map_err(|e| TrialError::DeltaComputation(e.to_string()))?,
+        None => coordinator.snapshot_empty(scratch_dir),
+    }
 
     let network_boundary = match config.mock_endpoints.as_ref() {
         Some(schema) => {
@@ -401,11 +415,12 @@ fn execute_isolated_on_platform(
     };
     let proxy_port = network_boundary.as_ref().map(|b| b.port);
 
-    let namespaces = if config.rootless {
-        NamespaceFlags::default() | NamespaceFlags::USER
-    } else {
-        NamespaceFlags::default()
-    };
+    let namespaces =
+        if config.rootless || config.minimum_security_level >= SecurityLevel::UsernsLandlock {
+            NamespaceFlags::default() | NamespaceFlags::USER
+        } else {
+            NamespaceFlags::default()
+        };
 
     let boundary_cfg = ProcessBoundaryConfig {
         namespaces,
@@ -453,17 +468,15 @@ fn execute_isolated_on_platform(
                 Ok(mut child) => {
                     let out_pipe = child.stdout.take();
                     let err_pipe = child.stderr.take();
-                    let t_out = std::thread::spawn(move || {
-                        if let Some(p) = out_pipe {
-                            drain_pipe_to_fd(p, stdout_fd, max_out_child);
-                        }
-                    });
-                    let t_err = std::thread::spawn(move || {
-                        if let Some(p) = err_pipe {
-                            drain_pipe_to_fd(p, stderr_fd, max_err_child);
-                        }
-                    });
-                    let line = match child.wait() {
+                    drain_pipes_with_poll(
+                        out_pipe,
+                        stdout_fd,
+                        max_out_child,
+                        err_pipe,
+                        stderr_fd,
+                        max_err_child,
+                    );
+                    match child.wait() {
                         Ok(st) => {
                             if let Some(code) = st.code() {
                                 format!("EXITED:{code}")
@@ -474,10 +487,7 @@ fn execute_isolated_on_platform(
                             }
                         }
                         Err(_) => "EXITED:128".to_string(),
-                    };
-                    let _ = t_out.join();
-                    let _ = t_err.join();
-                    line
+                    }
                 }
                 Err(error) => {
                     // SAFETY: `stderr_fd` is open and inherited from the parent's `NamedTempFile`.
@@ -537,10 +547,10 @@ fn execute_isolated_on_platform(
                 .map_err(|e| TrialError::DeltaComputation(e.to_string()))?;
 
             let (stdout, stdout_truncated) =
-                read_bounded_and_unlink(&mut stdout_capture, config.limits.max_stdout_bytes)?;
+                read_bounded_capture(&mut stdout_capture, config.limits.max_stdout_bytes)?;
             let (stderr, stderr_truncated) =
-                read_bounded_and_unlink(&mut stderr_capture, config.limits.max_stderr_bytes)?;
-            let (status_raw, _) = read_bounded_and_unlink(&mut status_capture, Some(64))?;
+                read_bounded_capture(&mut stderr_capture, config.limits.max_stderr_bytes)?;
+            let (status_raw, _) = read_bounded_capture(&mut status_capture, Some(64))?;
             let status_text = String::from_utf8_lossy(&status_raw);
             let trimmed = status_text.trim();
             if let Some(sig_str) = trimmed.strip_prefix("SIGNALED:") {
@@ -569,33 +579,130 @@ fn execute_isolated_on_platform(
 }
 
 #[cfg(target_os = "linux")]
-fn drain_pipe_to_fd(mut reader: impl std::io::Read, target_fd: i32, cap: Option<usize>) {
-    use std::io::Write;
-    use std::os::unix::io::FromRawFd;
+struct PollPipeDrain {
+    reader: fs::File,
+    sink: std::mem::ManuallyDrop<fs::File>,
+    cap: Option<usize>,
+    written: usize,
+    open: bool,
+}
 
-    // SAFETY: `target_fd` is open and inherited from the parent's `NamedTempFile`.
-    let mut sink = unsafe { std::mem::ManuallyDrop::new(fs::File::from_raw_fd(target_fd)) };
-    let mut written = 0usize;
-    let mut buf = [0u8; 8192];
-    loop {
-        match reader.read(&mut buf) {
-            Ok(0) => break,
-            Err(err) if err.kind() == std::io::ErrorKind::Interrupted => continue,
-            Err(_) => break,
-            Ok(n) => {
-                if let Some(limit) = cap {
-                    // Store up to limit + 1 bytes so parent cleanly detects truncation.
-                    let budget = limit.saturating_add(1).saturating_sub(written);
-                    if budget > 0 {
-                        let take = budget.min(n);
-                        let _ = sink.write_all(&buf[..take]);
-                        written += take;
+#[cfg(target_os = "linux")]
+impl PollPipeDrain {
+    fn new(reader: fs::File, sink_fd: i32, cap: Option<usize>) -> Self {
+        use std::os::unix::io::{AsRawFd, FromRawFd};
+
+        let fd = reader.as_raw_fd();
+        // SAFETY: `fd` is a valid open pipe file descriptor owned by `reader`.
+        unsafe {
+            let flags = libc::fcntl(fd, libc::F_GETFL);
+            if flags >= 0 {
+                let _ = libc::fcntl(fd, libc::F_SETFL, flags | libc::O_NONBLOCK);
+            }
+        }
+        // SAFETY: `sink_fd` is open and inherited from the parent's `NamedTempFile`.
+        let sink = unsafe { std::mem::ManuallyDrop::new(fs::File::from_raw_fd(sink_fd)) };
+        Self {
+            reader,
+            sink,
+            cap,
+            written: 0,
+            open: true,
+        }
+    }
+
+    fn drain_available(&mut self) {
+        use std::io::{ErrorKind, Read, Write};
+
+        let mut buf = [0u8; 8192];
+        while self.open {
+            match self.reader.read(&mut buf) {
+                Ok(0) => {
+                    self.open = false;
+                }
+                Ok(n) => {
+                    if let Some(limit) = self.cap {
+                        // Store up to limit + 1 bytes so parent cleanly detects truncation.
+                        let budget = limit.saturating_add(1).saturating_sub(self.written);
+                        if budget > 0 {
+                            let take = budget.min(n);
+                            let _ = self.sink.write_all(&buf[..take]);
+                            self.written += take;
+                        }
+                    } else {
+                        let _ = self.sink.write_all(&buf[..n]);
                     }
-                } else {
-                    let _ = sink.write_all(&buf[..n]);
+                }
+                Err(err) if err.kind() == ErrorKind::Interrupted => continue,
+                Err(err) if err.kind() == ErrorKind::WouldBlock => break,
+                Err(_) => {
+                    self.open = false;
                 }
             }
         }
     }
-    let _ = sink.flush();
+}
+
+#[cfg(target_os = "linux")]
+fn drain_pipes_with_poll(
+    out_pipe: Option<std::process::ChildStdout>,
+    stdout_fd: i32,
+    max_out: Option<usize>,
+    err_pipe: Option<std::process::ChildStderr>,
+    stderr_fd: i32,
+    max_err: Option<usize>,
+) {
+    use std::io::Write;
+    use std::os::unix::io::{AsRawFd, OwnedFd};
+
+    let mut drains = Vec::with_capacity(2);
+    if let Some(pipe) = out_pipe {
+        drains.push(PollPipeDrain::new(
+            fs::File::from(OwnedFd::from(pipe)),
+            stdout_fd,
+            max_out,
+        ));
+    }
+    if let Some(pipe) = err_pipe {
+        drains.push(PollPipeDrain::new(
+            fs::File::from(OwnedFd::from(pipe)),
+            stderr_fd,
+            max_err,
+        ));
+    }
+
+    while drains.iter().any(|d| d.open) {
+        let mut active_indices = Vec::with_capacity(2);
+        let mut pollfds = Vec::with_capacity(2);
+        for (idx, drain) in drains.iter().enumerate() {
+            if drain.open {
+                active_indices.push(idx);
+                pollfds.push(libc::pollfd {
+                    fd: drain.reader.as_raw_fd(),
+                    events: libc::POLLIN,
+                    revents: 0,
+                });
+            }
+        }
+        if pollfds.is_empty() {
+            break;
+        }
+        // SAFETY: `pollfds` points to valid stack-owned structs for open descriptors.
+        let rc = unsafe { libc::poll(pollfds.as_mut_ptr(), pollfds.len() as libc::nfds_t, -1) };
+        if rc < 0 {
+            if std::io::Error::last_os_error().kind() == std::io::ErrorKind::Interrupted {
+                continue;
+            }
+            break;
+        }
+        for (poll_slot, drain_idx) in active_indices.into_iter().enumerate() {
+            if pollfds[poll_slot].revents != 0 {
+                drains[drain_idx].drain_available();
+            }
+        }
+    }
+
+    for drain in &mut drains {
+        let _ = drain.sink.flush();
+    }
 }

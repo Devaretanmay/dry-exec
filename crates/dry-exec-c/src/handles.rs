@@ -2,10 +2,10 @@
 
 use crate::error::{
     DryexecError, DryexecStatus, clear_error_out, path_to_cstring_opt, sanitize_cstring,
-    write_error_out,
+    write_error_out, write_trial_error,
 };
 use crate::options::parse_trial_options;
-use dry_exec_core::delta::{FsCaptureInfo, FsMutation, InterceptedRequest};
+use dry_exec_core::delta::InterceptedRequest;
 use dry_exec_core::trial::{
     CommitAuthorization, TrialHandle, TrialState, recover_workspace_journals, run_workspace_trial,
 };
@@ -89,31 +89,14 @@ pub enum DryexecNoul {
     Escalate = 2,
 }
 
-pub(crate) struct CByteDeltaView {
-    pub offset: usize,
-    pub original: Vec<u8>,
-    pub mutated: Vec<u8>,
-}
-
-pub(crate) struct CFsMutationView {
-    pub kind: DryexecFsMutationKind,
+pub(crate) struct CFsStrings {
     pub path: CString,
-    pub mode: u32,
-    pub has_mode: bool,
-    pub size: u64,
-    pub has_size: bool,
     pub is_hazard: bool,
-    pub capture: FsCaptureInfo,
-    pub has_capture: bool,
-    pub deltas: Vec<CByteDeltaView>,
 }
 
-pub(crate) struct CNetworkView {
+pub(crate) struct CNetworkStrings {
     pub method: CString,
     pub url: CString,
-    pub response_status: u16,
-    pub request_body: Vec<u8>,
-    pub response_body: Vec<u8>,
 }
 
 /// Opaque handle to a completed workspace trial awaiting caller inspection and commit/rollback.
@@ -125,8 +108,8 @@ pub(crate) struct CNetworkView {
 /// invalid state transitions with `DryexecStatus::InvalidState`.
 pub struct DryexecTrial {
     pub(crate) inner: TrialHandle,
-    pub(crate) fs_views: Vec<CFsMutationView>,
-    pub(crate) net_views: Vec<CNetworkView>,
+    pub(crate) fs_strings: Vec<CFsStrings>,
+    pub(crate) net_strings: Vec<CNetworkStrings>,
     pub(crate) deferred_hazards: usize,
     pub(crate) decision_reason: Option<CString>,
 }
@@ -134,78 +117,28 @@ pub struct DryexecTrial {
 impl DryexecTrial {
     pub(crate) fn new(handle: TrialHandle) -> Self {
         let delta = handle.delta();
-        let deferred_hazards = delta
-            .fs_mutations
-            .iter()
-            .filter(|m| m.is_deferred_execution_hazard())
-            .count();
-
-        let fs_views = delta
+        let mut deferred_hazards = 0usize;
+        let fs_strings = delta
             .fs_mutations
             .iter()
             .map(|m| {
                 let is_hazard = m.is_deferred_execution_hazard();
-                match m {
-                    FsMutation::Created { path, mode, size } => CFsMutationView {
-                        kind: DryexecFsMutationKind::Created,
-                        path: sanitize_cstring(&path.to_string_lossy()),
-                        mode: *mode,
-                        has_mode: true,
-                        size: *size,
-                        has_size: true,
-                        is_hazard,
-                        capture: FsCaptureInfo::default(),
-                        has_capture: false,
-                        deltas: Vec::new(),
-                    },
-                    FsMutation::Modified {
-                        path,
-                        deltas,
-                        capture,
-                    } => CFsMutationView {
-                        kind: DryexecFsMutationKind::Modified,
-                        path: sanitize_cstring(&path.to_string_lossy()),
-                        mode: 0,
-                        has_mode: false,
-                        size: capture.mutated_size,
-                        has_size: true,
-                        is_hazard,
-                        capture: capture.clone(),
-                        has_capture: true,
-                        deltas: deltas
-                            .iter()
-                            .map(|d| CByteDeltaView {
-                                offset: d.offset,
-                                original: d.original.clone(),
-                                mutated: d.mutated.clone(),
-                            })
-                            .collect(),
-                    },
-                    FsMutation::Deleted { path } => CFsMutationView {
-                        kind: DryexecFsMutationKind::Deleted,
-                        path: sanitize_cstring(&path.to_string_lossy()),
-                        mode: 0,
-                        has_mode: false,
-                        size: 0,
-                        has_size: false,
-                        is_hazard,
-                        capture: FsCaptureInfo::default(),
-                        has_capture: false,
-                        deltas: Vec::new(),
-                    },
+                if is_hazard {
+                    deferred_hazards += 1;
+                }
+                CFsStrings {
+                    path: sanitize_cstring(&m.path().to_string_lossy()),
+                    is_hazard,
                 }
             })
             .collect();
 
-        let net_views = delta
+        let net_strings = delta
             .network_mutations
             .iter()
-            .map(|req: &InterceptedRequest| CNetworkView {
+            .map(|req: &InterceptedRequest| CNetworkStrings {
                 method: sanitize_cstring(&req.method),
                 url: sanitize_cstring(&req.url),
-                response_status: req.response_status,
-                request_body: req.request_body.clone(),
-                response_body: req.response_body.clone(),
             })
             .collect();
 
@@ -213,10 +146,30 @@ impl DryexecTrial {
 
         Self {
             inner: handle,
-            fs_views,
-            net_views,
+            fs_strings,
+            net_strings,
             deferred_hazards,
             decision_reason,
+        }
+    }
+}
+
+fn ffi_status(
+    out_err: *mut *mut DryexecError,
+    panic_msg: &str,
+    f: impl FnOnce() -> DryexecStatus,
+) -> DryexecStatus {
+    match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        clear_error_out(out_err);
+        f()
+    })) {
+        Ok(status) => status,
+        Err(_) => {
+            write_error_out(
+                out_err,
+                DryexecError::from_parts(DryexecStatus::InternalError, panic_msg),
+            );
+            DryexecStatus::InternalError
         }
     }
 }
@@ -231,8 +184,7 @@ pub extern "C" fn dryexec_trial_run(
     out_trial: *mut *mut DryexecTrial,
     out_err: *mut *mut DryexecError,
 ) -> DryexecStatus {
-    let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-        clear_error_out(out_err);
+    ffi_status(out_err, "Unexpected panic across FFI boundary", || {
         if out_trial.is_null() {
             write_error_out(
                 out_err,
@@ -262,28 +214,9 @@ pub extern "C" fn dryexec_trial_run(
                 }
                 DryexecStatus::Ok
             }
-            Err(err) => {
-                let c_err = DryexecError::from_trial_error(err);
-                let code = crate::error::dryexec_error_code(&c_err as *const DryexecError);
-                write_error_out(out_err, c_err);
-                code
-            }
+            Err(err) => write_trial_error(out_err, err),
         }
-    }));
-
-    match outcome {
-        Ok(status) => status,
-        Err(_) => {
-            write_error_out(
-                out_err,
-                DryexecError::from_parts(
-                    DryexecStatus::InternalError,
-                    "Unexpected panic across FFI boundary",
-                ),
-            );
-            DryexecStatus::InternalError
-        }
-    }
+    })
 }
 
 /// Commit staged workspace changes using journaled recovery semantics and authorization checks.
@@ -296,8 +229,7 @@ pub extern "C" fn dryexec_trial_commit(
     authorization: u32,
     out_err: *mut *mut DryexecError,
 ) -> DryexecStatus {
-    let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-        clear_error_out(out_err);
+    ffi_status(out_err, "Unexpected panic during commit", || {
         if trial.is_null() {
             write_error_out(
                 out_err,
@@ -323,28 +255,9 @@ pub extern "C" fn dryexec_trial_commit(
         let trial_ref = unsafe { &*trial };
         match trial_ref.inner.commit(auth.into()) {
             Ok(()) => DryexecStatus::Ok,
-            Err(err) => {
-                let c_err = DryexecError::from_trial_error(err);
-                let code = crate::error::dryexec_error_code(&c_err as *const DryexecError);
-                write_error_out(out_err, c_err);
-                code
-            }
+            Err(err) => write_trial_error(out_err, err),
         }
-    }));
-
-    match outcome {
-        Ok(status) => status,
-        Err(_) => {
-            write_error_out(
-                out_err,
-                DryexecError::from_parts(
-                    DryexecStatus::InternalError,
-                    "Unexpected panic during commit",
-                ),
-            );
-            DryexecStatus::InternalError
-        }
-    }
+    })
 }
 
 /// Discard trial scratch changes without mutating `workspace_dir`.
@@ -353,8 +266,7 @@ pub extern "C" fn dryexec_trial_rollback(
     trial: *mut DryexecTrial,
     out_err: *mut *mut DryexecError,
 ) -> DryexecStatus {
-    let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-        clear_error_out(out_err);
+    ffi_status(out_err, "Unexpected panic during rollback", || {
         if trial.is_null() {
             write_error_out(
                 out_err,
@@ -366,28 +278,9 @@ pub extern "C" fn dryexec_trial_rollback(
         let trial_ref = unsafe { &*trial };
         match trial_ref.inner.rollback() {
             Ok(()) => DryexecStatus::Ok,
-            Err(err) => {
-                let c_err = DryexecError::from_trial_error(err);
-                let code = crate::error::dryexec_error_code(&c_err as *const DryexecError);
-                write_error_out(out_err, c_err);
-                code
-            }
+            Err(err) => write_trial_error(out_err, err),
         }
-    }));
-
-    match outcome {
-        Ok(status) => status,
-        Err(_) => {
-            write_error_out(
-                out_err,
-                DryexecError::from_parts(
-                    DryexecStatus::InternalError,
-                    "Unexpected panic during rollback",
-                ),
-            );
-            DryexecStatus::InternalError
-        }
-    }
+    })
 }
 
 /// Return current trial lifecycle state, or `DryexecTrialState::Failed` if `trial == NULL`.
@@ -415,7 +308,7 @@ pub extern "C" fn dryexec_trial_recovery_journal_path(trial: *const DryexecTrial
         // SAFETY: Non-NULL `trial` points to a valid live `DryexecTrial`.
         let trial_ref = unsafe { &*trial };
         let path = trial_ref.inner.recovery_journal_path();
-        match path_to_cstring_opt(path) {
+        match path_to_cstring_opt(path.as_deref()) {
             Some(cstr) => cstr.into_raw(),
             None => std::ptr::null_mut(),
         }
@@ -445,8 +338,7 @@ pub extern "C" fn dryexec_recover_workspace_journals(
     out_recovered_count: *mut usize,
     out_err: *mut *mut DryexecError,
 ) -> DryexecStatus {
-    let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-        clear_error_out(out_err);
+    ffi_status(out_err, "Unexpected panic during journal recovery", || {
         if !out_recovered_count.is_null() {
             // SAFETY: Non-NULL `out_recovered_count` is a valid writable pointer.
             unsafe {
@@ -495,21 +387,7 @@ pub extern "C" fn dryexec_recover_workspace_journals(
                 DryexecStatus::RecoveryNeeded
             }
         }
-    }));
-
-    match outcome {
-        Ok(status) => status,
-        Err(_) => {
-            write_error_out(
-                out_err,
-                DryexecError::from_parts(
-                    DryexecStatus::InternalError,
-                    "Unexpected panic during journal recovery",
-                ),
-            );
-            DryexecStatus::InternalError
-        }
-    }
+    })
 }
 
 /// Release a `DryexecTrial` handle. Passing NULL is a safe no-op.

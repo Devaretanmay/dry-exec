@@ -178,6 +178,9 @@ def test_callable_literal_args_rejected_before_sandbox():
     with pytest.raises(TypeError, match="literal-serializable"):
         _callable_command(sample, (CustomObj(),), {})
 
+    with pytest.raises(TypeError, match="named def/async def"):
+        _callable_command(lambda x: x, (1,), {})
+
 
 @pytest.mark.asyncio
 async def test_mcp_call_rejects_non_literal_args_without_fallback():

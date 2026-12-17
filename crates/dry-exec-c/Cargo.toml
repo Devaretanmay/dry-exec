@@ -14,7 +14,6 @@ crate-type = ["cdylib", "staticlib", "rlib"]
 
 [dependencies]
 dry-exec-core = { version = "0.1.0", path = "../dry-exec-core" }
-libc = "0.2"
 
 [dev-dependencies]
 tempfile = "3.27"

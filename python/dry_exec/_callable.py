@@ -64,10 +64,17 @@ def extract_callable_source(fn: Callable[..., Any]) -> str:
     source = textwrap.dedent(inspect.getsource(fn))
     module = ast.parse(source)
     definition = next(
-        node
-        for node in module.body
-        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef))
+        (
+            node
+            for node in module.body
+            if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef))
+        ),
+        None,
     )
+    if definition is None:
+        raise TypeError(
+            f"Cannot extract standalone function definition for {fn!r}; pass a named def/async def."
+        )
     definition.decorator_list = []
     return ast.unparse(definition)
 

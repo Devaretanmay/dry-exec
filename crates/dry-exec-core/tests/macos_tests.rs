@@ -1,60 +1,47 @@
-//! macOS Seatbelt and APFS Copy-on-Write integration tests.
+//! macOS Seatbelt runtime confinement and proxy integration tests.
 #![cfg(target_os = "macos")]
 
-use dry_exec_core::delta::{
-    FsMutation, MockResponse, NetworkMockSchema, TransparentProxy, apfs_clone_directory,
-    compute_macos_fs_delta,
+use dry_exec_core::delta::{MockResponse, NetworkMockSchema, TransparentProxy};
+use dry_exec_core::isolation::{
+    MacosCommandLimits, SeatbeltConfig, execute_macos_command_with_limits,
+    validate_macos_writable_root,
 };
-use dry_exec_core::isolation::{SeatbeltConfig, generate_seatbelt_profile};
 use std::fs;
 use std::io::{Read, Write};
 use std::net::TcpStream;
 use tempfile::tempdir;
 
 #[test]
-fn test_macos_sbpl_generation() {
-    let config = SeatbeltConfig {
-        loopback_proxy_port: Some(31415),
+fn test_macos_seatbelt_blocks_outside_writes_at_runtime() {
+    let outside = tempdir().expect("outside tempdir");
+    let canary = outside.path().join("host_untouched.txt");
+    fs::write(&canary, b"intact").expect("write canary");
+
+    let scratch_root = tempdir().expect("scratch tempdir");
+    let scratch = validate_macos_writable_root(scratch_root.path(), true).expect("valid root");
+    let cfg = SeatbeltConfig {
+        allowed_write_paths: vec![scratch.clone()],
         ..SeatbeltConfig::default()
     };
-    let profile = generate_seatbelt_profile(&config);
+    let script = format!(
+        "echo ok > inside.txt && echo pwn > '{}' 2>/dev/null; echo $?",
+        canary.display()
+    );
+    let outcome = execute_macos_command_with_limits(
+        &scratch,
+        &cfg,
+        &["/bin/sh".into(), "-c".into(), script],
+        None,
+        &MacosCommandLimits::default(),
+    )
+    .expect("seatbelt run");
 
-    assert!(profile.contains("(version 1)"));
-    assert!(profile.contains("(deny default)"));
-    assert!(profile.contains("(allow process-exec (literal \"/bin/echo\"))"));
-    assert!(profile.contains("(allow network-outbound (to ip \"localhost:31415\"))"));
-    assert!(!profile.contains("localhost:*"));
-    assert!(profile.contains("(allow file-write* (subpath \"/private/tmp/dex_ephemeral\"))"));
-}
-
-#[test]
-fn test_macos_apfs_clone_and_diffing() {
-    let base_tmp = tempdir().expect("base tempdir");
-    let ephem_tmp = tempdir().expect("ephemeral tempdir");
-
-    let original_file = base_tmp.path().join("config.json");
-    fs::write(&original_file, b"{\"env\": \"baseline\"}").expect("write file");
-
-    let clone_dst = ephem_tmp.path().join("ephemeral_workspace");
-    apfs_clone_directory(base_tmp.path(), &clone_dst).expect("clone directory");
-
-    assert!(clone_dst.join("config.json").exists());
-
-    // Apply mutations in the ephemeral clone
-    fs::write(clone_dst.join("config.json"), b"{\"env\": \"mutated\"}").expect("modify file");
-    fs::write(clone_dst.join("output.log"), b"new logs").expect("create file");
-
-    let deltas = compute_macos_fs_delta(base_tmp.path(), &clone_dst).expect("compute deltas");
-    assert_eq!(deltas.len(), 2);
-
-    let has_created = deltas
-        .iter()
-        .any(|m| matches!(m, FsMutation::Created { .. }));
-    let has_modified = deltas
-        .iter()
-        .any(|m| matches!(m, FsMutation::Modified { .. }));
-    assert!(has_created);
-    assert!(has_modified);
+    assert_eq!(
+        fs::read_to_string(scratch.join("inside.txt")).unwrap(),
+        "ok\n"
+    );
+    assert_eq!(fs::read_to_string(&canary).unwrap(), "intact");
+    assert_ne!(String::from_utf8_lossy(&outcome.stdout).trim(), "0");
 }
 
 #[test]

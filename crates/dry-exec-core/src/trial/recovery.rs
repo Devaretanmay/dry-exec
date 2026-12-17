@@ -1,9 +1,11 @@
 //! Persistent transaction journal and workspace crash recovery.
 
-use crate::delta::digest::hex_encode;
+use crate::delta::digest::{hex_decode, hex_encode};
+use std::ffi::{OsStr, OsString};
 use std::fs;
 use std::io::Write;
-use std::path::{Path, PathBuf};
+use std::os::unix::ffi::{OsStrExt, OsStringExt};
+use std::path::{Component, Path, PathBuf};
 
 const JOURNAL_MAGIC: &str = "DRYEXEC_JOURNAL_V1";
 const JOURNAL_MANIFEST: &str = "journal.manifest";
@@ -98,7 +100,7 @@ impl TransactionJournal {
         content.push_str(JOURNAL_MAGIC);
         content.push('\n');
         content.push_str("WORKSPACE_HEX=");
-        content.push_str(&hex_encode(self.workspace.to_string_lossy().as_bytes()));
+        content.push_str(&hex_encode(self.workspace.as_os_str().as_bytes()));
         content.push('\n');
         content.push_str("STATUS=");
         content.push_str(self.status.as_str());
@@ -108,7 +110,7 @@ impl TransactionJournal {
             match entry {
                 JournalEntry::CreatedTarget { rel_path } => {
                     content.push_str("CREATED ");
-                    content.push_str(&hex_encode(rel_path.to_string_lossy().as_bytes()));
+                    content.push_str(&hex_encode(rel_path.as_os_str().as_bytes()));
                     content.push('\n');
                 }
                 JournalEntry::BackupTarget {
@@ -116,14 +118,14 @@ impl TransactionJournal {
                     backup_name,
                 } => {
                     content.push_str("BACKUP ");
-                    content.push_str(&hex_encode(rel_path.to_string_lossy().as_bytes()));
+                    content.push_str(&hex_encode(rel_path.as_os_str().as_bytes()));
                     content.push(' ');
                     content.push_str(backup_name);
                     content.push('\n');
                 }
                 JournalEntry::CreatedDir { rel_path } => {
                     content.push_str("DIR ");
-                    content.push_str(&hex_encode(rel_path.to_string_lossy().as_bytes()));
+                    content.push_str(&hex_encode(rel_path.as_os_str().as_bytes()));
                     content.push('\n');
                 }
             }
@@ -160,9 +162,10 @@ impl TransactionJournal {
         for line in lines {
             if let Some(hex_ws) = line.strip_prefix("WORKSPACE_HEX=") {
                 let bytes = hex_decode(hex_ws)?;
-                let decoded = String::from_utf8(bytes)
-                    .map_err(|e| format!("Invalid UTF-8 workspace path in journal: {e}"))?;
-                workspace = Some(PathBuf::from(decoded));
+                if bytes.is_empty() {
+                    return Err("Empty WORKSPACE_HEX in journal".to_string());
+                }
+                workspace = Some(PathBuf::from(OsString::from_vec(bytes)));
             } else if let Some(raw_status) = line.strip_prefix("STATUS=") {
                 status = JournalStatus::parse(raw_status);
             } else if let Some(hex_rel) = line.strip_prefix("CREATED ") {
@@ -170,13 +173,10 @@ impl TransactionJournal {
                     rel_path: decode_rel_path(hex_rel)?,
                 });
             } else if let Some(rest) = line.strip_prefix("BACKUP ") {
-                let mut parts = rest.splitn(2, ' ');
-                let hex_rel = parts
-                    .next()
+                let (hex_rel, backup_name) = rest
+                    .split_once(' ')
                     .ok_or_else(|| "Malformed BACKUP entry in journal".to_string())?;
-                let backup_name = parts
-                    .next()
-                    .ok_or_else(|| "Missing backup filename in journal".to_string())?;
+                validate_backup_name(backup_name)?;
                 entries.push(JournalEntry::BackupTarget {
                     rel_path: decode_rel_path(hex_rel)?,
                     backup_name: backup_name.to_string(),
@@ -185,6 +185,8 @@ impl TransactionJournal {
                 entries.push(JournalEntry::CreatedDir {
                     rel_path: decode_rel_path(hex_rel)?,
                 });
+            } else if !line.trim().is_empty() {
+                return Err(format!("Unknown directive in journal manifest: {line:?}"));
             }
         }
 
@@ -204,6 +206,18 @@ impl TransactionJournal {
     /// On clean completion removes the journal directory; on failure marks `RECOVERY_NEEDED` and
     /// preserves the journal and backup payloads on disk.
     pub fn restore_and_cleanup(&mut self, workspace: &Path) -> Result<(), String> {
+        if let (Ok(expected), Ok(actual)) = (
+            fs::canonicalize(&self.workspace),
+            fs::canonicalize(workspace),
+        ) && expected != actual
+        {
+            return Err(format!(
+                "Journal belongs to workspace {} rather than {}",
+                expected.display(),
+                actual.display()
+            ));
+        }
+
         let mut errors = Vec::new();
         if let Err(err) = self.set_status(JournalStatus::RollingBack) {
             errors.push(format!("update journal status: {err}"));
@@ -225,10 +239,10 @@ impl TransactionJournal {
                     let backup = self.dir.join(backup_name);
                     // Only replace `target` when `backup` actually exists on disk; a crash between
                     // writing the journal intent and renaming `target` leaves `target` intact.
-                    if !target_exists(&backup) {
+                    if fs::symlink_metadata(&backup).is_err() {
                         continue;
                     }
-                    if target_exists(&target)
+                    if fs::symlink_metadata(&target).is_ok()
                         && let Err(err) = remove_path_if_exists(&target)
                     {
                         errors.push(format!("replace {}: {err}", target.display()));
@@ -294,6 +308,10 @@ impl TransactionJournal {
 
 /// Find any existing uncleaned `.dex_journal_*` directories directly inside `workspace`.
 pub fn find_active_journals(workspace: &Path) -> Vec<PathBuf> {
+    find_prefixed_subdirs(workspace, ".dex_journal_")
+}
+
+fn find_prefixed_subdirs(workspace: &Path, prefix: &str) -> Vec<PathBuf> {
     let Ok(entries) = fs::read_dir(workspace) else {
         return Vec::new();
     };
@@ -301,11 +319,11 @@ pub fn find_active_journals(workspace: &Path) -> Vec<PathBuf> {
         .filter_map(|entry| entry.ok())
         .map(|entry| entry.path())
         .filter(|path| {
-            path.is_dir()
-                && path
-                    .file_name()
-                    .and_then(|n| n.to_str())
-                    .is_some_and(|name| name.starts_with(".dex_journal_"))
+            path.file_name()
+                .and_then(OsStr::to_str)
+                .is_some_and(|name| name.starts_with(prefix))
+                && fs::symlink_metadata(path)
+                    .is_ok_and(|meta| meta.is_dir() && !meta.file_type().is_symlink())
         })
         .collect();
     found.sort();
@@ -327,16 +345,20 @@ pub fn recover_workspace_journals(workspace: &Path) -> Result<usize, String> {
         }
         recovered += 1;
     }
+    for stage_dir in find_prefixed_subdirs(workspace, ".dex_stage_") {
+        fs::remove_dir_all(&stage_dir).map_err(|e| {
+            format!(
+                "Failed to remove orphaned staging dir {}: {e}",
+                stage_dir.display()
+            )
+        })?;
+    }
     Ok(recovered)
 }
 
 pub(crate) fn fsync_dir(dir: &Path) -> std::io::Result<()> {
     let file = fs::File::open(dir)?;
     file.sync_all()
-}
-
-fn target_exists(path: &Path) -> bool {
-    fs::symlink_metadata(path).is_ok()
 }
 
 fn remove_path_if_exists(path: &Path) -> std::io::Result<()> {
@@ -355,43 +377,24 @@ fn remove_path_if_exists(path: &Path) -> std::io::Result<()> {
 
 fn decode_rel_path(hex_str: &str) -> Result<PathBuf, String> {
     let bytes = hex_decode(hex_str)?;
-    let decoded = String::from_utf8(bytes)
-        .map_err(|e| format!("Invalid UTF-8 relative path in journal: {e}"))?;
-    let rel = PathBuf::from(&decoded);
-    if rel.is_absolute()
-        || rel.components().any(|c| {
-            matches!(
-                c,
-                std::path::Component::ParentDir | std::path::Component::RootDir
-            )
-        })
-    {
-        return Err(format!("Unsafe path in journal manifest: {decoded:?}"));
+    if bytes.is_empty() {
+        return Err("Empty relative path in journal manifest".to_string());
+    }
+    let rel = PathBuf::from(OsString::from_vec(bytes));
+    if rel.as_os_str().is_empty() || !rel.components().all(|c| matches!(c, Component::Normal(_))) {
+        return Err(format!("Unsafe path in journal manifest: {:?}", rel));
     }
     Ok(rel)
 }
 
-fn hex_decode(hex: &str) -> Result<Vec<u8>, String> {
-    let trimmed = hex.trim();
-    if !trimmed.len().is_multiple_of(2) {
-        return Err("Odd-length hex string in journal".to_string());
+fn validate_backup_name(name: &str) -> Result<(), String> {
+    if name.is_empty() || name.contains(['/', '\\', '\0']) {
+        return Err(format!("Unsafe backup filename in journal: {name:?}"));
     }
-    let bytes = trimmed.as_bytes();
-    let mut out = Vec::with_capacity(bytes.len() / 2);
-    for pair in bytes.as_chunks::<2>().0 {
-        let hi = hex_nibble(pair[0])?;
-        let lo = hex_nibble(pair[1])?;
-        out.push((hi << 4) | lo);
-    }
-    Ok(out)
-}
-
-fn hex_nibble(b: u8) -> Result<u8, String> {
-    match b {
-        b'0'..=b'9' => Ok(b - b'0'),
-        b'a'..=b'f' => Ok(b - b'a' + 10),
-        b'A'..=b'F' => Ok(b - b'A' + 10),
-        other => Err(format!("Invalid hex byte {other}")),
+    let mut comps = Path::new(name).components();
+    match (comps.next(), comps.next()) {
+        (Some(Component::Normal(_)), None) => Ok(()),
+        _ => Err(format!("Unsafe backup filename in journal: {name:?}")),
     }
 }
 
@@ -446,6 +449,26 @@ mod tests {
         assert!(decode_rel_path(&traversal_hex).is_err());
         let abs_hex = hex_encode(b"/etc/passwd");
         assert!(decode_rel_path(&abs_hex).is_err());
+        assert!(decode_rel_path("").is_err());
+        assert!(decode_rel_path(&hex_encode(b".")).is_err());
+        assert!(validate_backup_name("../pwn").is_err());
+        assert!(validate_backup_name(".").is_err());
+        assert!(validate_backup_name("bak_0").is_ok());
+
+        let ws_hex = hex_encode(dir.path().as_os_str().as_bytes());
+        fs::write(
+            bad_dir.join(JOURNAL_MANIFEST),
+            format!("DRYEXEC_JOURNAL_V1\nWORKSPACE_HEX={ws_hex}\nSTATUS=PREPARED\nUNKNOWN x\n"),
+        )
+        .unwrap();
+        assert!(TransactionJournal::load(&bad_dir).is_err());
+
+        fs::write(
+            bad_dir.join(JOURNAL_MANIFEST),
+            format!("DRYEXEC_JOURNAL_V1\nWORKSPACE_HEX={ws_hex}\nSTATUS=PREPARED\nBACKUP 612e747874 ../escape\n"),
+        )
+        .unwrap();
+        assert!(TransactionJournal::load(&bad_dir).is_err());
     }
 
     proptest! {

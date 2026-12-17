@@ -13,9 +13,6 @@ pub const DEFAULT_MAX_MUTATED_BYTES: usize = 1_048_576;
 /// Default maximum intercepted network calls before a delta breaches the risk ceiling.
 pub const DEFAULT_MAX_NETWORK_CALLS: usize = 16;
 
-/// Default tracked anonymous memory region size (64 MiB).
-pub const DEFAULT_TRACKED_MEMORY_BYTES: usize = 64 * 1024 * 1024;
-
 /// Default execution timeout for workspace trials (30 seconds).
 pub const DEFAULT_TIMEOUT_MS: u64 = 30_000;
 
@@ -61,8 +58,10 @@ pub fn probe_capabilities() -> HostCapabilities {
         let has_userns = crate::isolation::user_namespace_supported();
         let max_security_level = if has_landlock && has_userns {
             SecurityLevel::UsernsLandlock
-        } else {
+        } else if has_landlock {
             SecurityLevel::Process
+        } else {
+            SecurityLevel::None
         };
         HostCapabilities {
             has_landlock,
@@ -151,13 +150,14 @@ pub struct TrialConfig {
 impl TrialConfig {
     /// Construct a workspace trial configuration using calibrated defaults.
     pub fn new(workspace_dir: Option<PathBuf>, argv: Vec<String>) -> Self {
+        let env = DecisionEnvironment::default();
         Self {
             workspace_dir,
             argv,
             mock_endpoints: None,
-            max_mutated_bytes: DEFAULT_MAX_MUTATED_BYTES,
-            max_network_calls: DEFAULT_MAX_NETWORK_CALLS,
-            auto_commit_threshold: DEFAULT_AUTO_COMMIT_THRESHOLD,
+            max_mutated_bytes: env.max_mutated_bytes,
+            max_network_calls: env.max_network_calls,
+            auto_commit_threshold: env.max_risk_threshold,
             minimum_security_level: SecurityLevel::Process,
             rootless: false,
             extra_read_paths: Vec::new(),

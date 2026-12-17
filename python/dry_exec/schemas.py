@@ -145,7 +145,7 @@ class Environment(BaseModel):
                 message=(
                     f"Action '{action.action_id}' targeting resource '{action.target_resource}' "
                     f"violates environment boundary for '{self.name}'. Permitted targets: "
-                    f"{sorted(list(self.allowed_mutation_targets))}"
+                    f"{sorted(self.allowed_mutation_targets)}"
                 ),
                 invalid_target=action.target_resource,
                 violation_type="unauthorized_mutation_target",

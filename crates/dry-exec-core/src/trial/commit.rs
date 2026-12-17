@@ -62,12 +62,33 @@ impl WorkspaceFlockGuard {
             .write(true)
             .truncate(false)
             .mode(0o600)
+            .custom_flags(libc::O_NOFOLLOW)
             .open(&lock_path)
             .map_err(|e| TrialError::CommitFailed {
                 reason: format!("Failed to open workspace lock {}: {e}", lock_path.display()),
                 recovery_needed: false,
                 journal_path: None,
             })?;
+        let meta = file.metadata().map_err(|e| TrialError::CommitFailed {
+            reason: format!(
+                "Failed to inspect workspace lock {}: {e}",
+                lock_path.display()
+            ),
+            recovery_needed: false,
+            journal_path: None,
+        })?;
+        // SAFETY: `geteuid()` reads the calling process effective UID without side effects.
+        let euid = unsafe { libc::geteuid() };
+        if !meta.is_file() || meta.uid() != euid {
+            return Err(TrialError::CommitFailed {
+                reason: format!(
+                    "Workspace lock {} is not a regular file owned by current user",
+                    lock_path.display()
+                ),
+                recovery_needed: false,
+                journal_path: None,
+            });
+        }
         // SAFETY: `file` owns an open regular file descriptor valid for the duration of this call.
         let ret = unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX) };
         if ret != 0 {
@@ -129,7 +150,7 @@ pub(crate) fn apply_workspace_commit(
 
     let mut ops: BTreeMap<PathBuf, (PendingOp, &FsMutation)> = BTreeMap::new();
     for mutation in fs_mutations {
-        if let Some(rel) = relative_safe_path(mutation.path(), &sc) {
+        if let Some(rel) = classify_relative_path(mutation.path(), &sc)? {
             let op = match mutation {
                 FsMutation::Created { .. } | FsMutation::Modified { .. } => PendingOp::Apply,
                 FsMutation::Deleted { .. } => PendingOp::Delete,
@@ -171,6 +192,7 @@ pub(crate) fn apply_workspace_commit(
         })?;
 
     let mut touched_dirs: HashSet<PathBuf> = HashSet::new();
+    let mut deferred_dir_perms: Vec<(PathBuf, fs::Permissions)> = Vec::new();
     let result: Result<(), String> = (|| {
         for (idx, (rel, (op, _mutation))) in ops.iter().enumerate() {
             let target = ws.join(rel);
@@ -208,12 +230,14 @@ pub(crate) fn apply_workspace_commit(
                     missing_dirs.push(dir.to_path_buf());
                     probe = dir.parent();
                 }
-                if let Some(parent) = target.parent() {
-                    fs::create_dir_all(parent).map_err(|e| {
-                        format!("Failed to create parent {}: {e}", parent.display())
-                    })?;
+                // Log WAL directory/target intent BEFORE mutating workspace so crashes never leave untracked dirs.
+                if let Some(existing_parent) = probe
+                    && !missing_dirs.is_empty()
+                {
+                    touched_dirs.insert(existing_parent.to_path_buf());
                 }
-                for dir in missing_dirs.into_iter().rev() {
+                for dir in missing_dirs.iter().rev() {
+                    touched_dirs.insert(dir.clone());
                     if let Ok(rel_dir) = dir.strip_prefix(&ws) {
                         journal
                             .record(JournalEntry::CreatedDir {
@@ -233,6 +257,11 @@ pub(crate) fn apply_workspace_commit(
                         })
                         .map_err(|e| format!("Journal create record failure: {e}"))?;
                 }
+                if let Some(parent) = target.parent() {
+                    fs::create_dir_all(parent).map_err(|e| {
+                        format!("Failed to create parent {}: {e}", parent.display())
+                    })?;
+                }
 
                 let src_meta = fs::symlink_metadata(&source)
                     .map_err(|e| format!("Missing scratch source {}: {e}", source.display()))?;
@@ -248,11 +277,17 @@ pub(crate) fn apply_workspace_commit(
                 } else if src_meta.is_dir() {
                     fs::create_dir_all(&target)
                         .map_err(|e| format!("Failed to create dir {}: {e}", target.display()))?;
+                    deferred_dir_perms.push((target.clone(), src_meta.permissions()));
                 } else if src_meta.is_file() {
                     let staged = stage.path().join(format!("f_{idx}"));
                     copy_file_durable(&source, &staged, &src_meta)?;
                     fs::rename(&staged, &target)
                         .map_err(|e| format!("Failed to commit file {}: {e}", target.display()))?;
+                } else {
+                    return Err(format!(
+                        "Unsupported scratch file type at {}: only files, directories, and symlinks can be committed",
+                        source.display()
+                    ));
                 }
 
                 if let Some(parent) = target.parent() {
@@ -263,6 +298,12 @@ pub(crate) fn apply_workspace_commit(
             if let Some(hook) = fault_hook {
                 hook(&CommitFaultStage::AfterMutation { index: idx })?;
             }
+        }
+
+        // Apply directory modes deepest-first after committing children inside them.
+        for (dir, perms) in deferred_dir_perms.into_iter().rev() {
+            fs::set_permissions(&dir, perms)
+                .map_err(|e| format!("Failed setting permissions on {}: {e}", dir.display()))?;
         }
 
         if let Some(hook) = fault_hook {
@@ -361,10 +402,14 @@ fn detect_workspace_conflicts(
                     || prev.mtime_sec != curr.mtime()
                     || u32::try_from(curr.mtime_nsec()).ok() != Some(prev.mtime_nsec)
                 {
+                    let label = match mutation {
+                        FsMutation::Created { .. } => "created",
+                        FsMutation::Modified { .. } => "modified",
+                        FsMutation::Deleted { .. } => "deleted",
+                    };
                     return Err(TrialError::WorkspaceConflict(format!(
-                        "Workspace file {} changed externally since trial creation (mutation {})",
+                        "Workspace file {} changed externally since trial creation (mutation {label})",
                         rel.display(),
-                        mutation_kind_label(mutation)
                     )));
                 }
                 if curr.file_type().is_file() {
@@ -393,23 +438,20 @@ fn detect_workspace_conflicts(
     Ok(())
 }
 
-fn mutation_kind_label(mutation: &FsMutation) -> &'static str {
-    match mutation {
-        FsMutation::Created { .. } => "created",
-        FsMutation::Modified { .. } => "modified",
-        FsMutation::Deleted { .. } => "deleted",
-    }
-}
-
-fn relative_safe_path(raw: &Path, scratch: &Path) -> Option<PathBuf> {
+fn classify_relative_path(raw: &Path, scratch: &Path) -> Result<Option<PathBuf>, TrialError> {
     let rel = if raw.is_absolute() {
         let canonical_parent = raw
             .parent()
             .and_then(|p| fs::canonicalize(p).ok())
             .unwrap_or_else(|| raw.parent().unwrap_or(raw).to_path_buf());
-        let file_name = raw.file_name()?;
+        let Some(file_name) = raw.file_name() else {
+            return Ok(None);
+        };
         let normalized = canonical_parent.join(file_name);
-        normalized.strip_prefix(scratch).ok()?.to_path_buf()
+        let Ok(stripped) = normalized.strip_prefix(scratch) else {
+            return Ok(None);
+        };
+        stripped.to_path_buf()
     } else {
         raw.to_path_buf()
     };
@@ -419,26 +461,33 @@ fn relative_safe_path(raw: &Path, scratch: &Path) -> Option<PathBuf> {
         match comp {
             Component::CurDir => {}
             Component::Normal(seg) => clean.push(seg),
-            Component::ParentDir | Component::RootDir | Component::Prefix(_) => return None,
+            Component::ParentDir | Component::RootDir | Component::Prefix(_) => {
+                return Err(TrialError::WorkspaceConflict(format!(
+                    "Refusing unsafe relative path {}",
+                    raw.display()
+                )));
+            }
         }
     }
 
     if clean.as_os_str().is_empty() {
-        return None;
+        return Ok(None);
     }
-    if clean
-        .components()
-        .next()
-        .is_some_and(|c| c.as_os_str().to_string_lossy().starts_with(".dex_"))
-    {
-        return None;
+    if clean.components().next().is_some_and(|c| {
+        let s = c.as_os_str().to_string_lossy();
+        s.starts_with(".dex_journal_") || s.starts_with(".dex_stage_")
+    }) {
+        return Err(TrialError::WorkspaceConflict(format!(
+            "Refusing mutation targeting reserved internal path {}",
+            clean.display()
+        )));
     }
-    Some(clean)
+    Ok(Some(clean))
 }
 
 fn assert_inside_workspace(target: &Path, canonical_ws: &Path) -> Result<(), TrialError> {
     let mut probe = target.parent().unwrap_or(canonical_ws).to_path_buf();
-    while !probe.exists() {
+    while fs::symlink_metadata(&probe).is_err() {
         if !probe.pop() {
             return Err(TrialError::WorkspaceConflict(format!(
                 "Refusing commit outside workspace: {}",

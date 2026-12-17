@@ -176,7 +176,9 @@ impl TrialHandle {
         match guard.state {
             TrialState::PendingReview | TrialState::Failed => {
                 guard.state = TrialState::RolledBack;
-                guard.trial_root.take();
+                if let Some(root) = guard.trial_root.take() {
+                    remove_tempdir_tolerant(root);
+                }
                 Ok(())
             }
             TrialState::Committed | TrialState::RolledBack => Ok(()),
@@ -198,6 +200,7 @@ impl TrialHandle {
     }
 
     /// Internal commit entrypoint supporting deterministic fault injection in verification tests.
+    #[doc(hidden)]
     pub fn commit_with_hook(
         &self,
         authorization: CommitAuthorization,
@@ -252,7 +255,9 @@ impl TrialHandle {
         match commit_result {
             Ok(()) => {
                 guard.state = TrialState::Committed;
-                guard.trial_root.take();
+                if let Some(root) = guard.trial_root.take() {
+                    remove_tempdir_tolerant(root);
+                }
                 Ok(())
             }
             Err(err) => {
@@ -281,9 +286,43 @@ impl Drop for TrialHandle {
         let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         if guard.state == TrialState::PendingReview {
             guard.state = TrialState::RolledBack;
-            guard.trial_root.take();
+            if let Some(root) = guard.trial_root.take() {
+                remove_tempdir_tolerant(root);
+            }
         }
         // When `state == TrialState::RecoveryNeeded`, `recovery_journal_path` in the workspace is
         // intentionally untouched so callers can recover after process inspection/restart.
+    }
+}
+
+/// Drop a temporary directory, relaxing read-only (`0o555`) permissions if initial removal fails.
+pub(crate) fn remove_tempdir_tolerant(dir: TempDir) {
+    let path = dir.path().to_path_buf();
+    if dir.close().is_ok() {
+        return;
+    }
+    relax_permissions_recursive(&path);
+    let _ = std::fs::remove_dir_all(&path);
+}
+
+fn relax_permissions_recursive(root: &Path) {
+    use std::os::unix::fs::PermissionsExt;
+
+    let Ok(meta) = std::fs::symlink_metadata(root) else {
+        return;
+    };
+    if meta.file_type().is_symlink() {
+        return;
+    }
+    if meta.is_dir() {
+        let mode = meta.permissions().mode();
+        if (mode & 0o700) != 0o700 {
+            let _ = std::fs::set_permissions(root, std::fs::Permissions::from_mode(mode | 0o700));
+        }
+        if let Ok(entries) = std::fs::read_dir(root) {
+            for entry in entries.flatten() {
+                relax_permissions_recursive(&entry.path());
+            }
+        }
     }
 }

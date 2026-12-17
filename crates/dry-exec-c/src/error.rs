@@ -3,7 +3,7 @@
 use dry_exec_core::trial::TrialError;
 use std::ffi::CString;
 use std::os::raw::c_char;
-use std::path::PathBuf;
+use std::path::Path;
 
 /// C ABI result codes returned by all `dryexec_*` status functions.
 #[repr(C)]
@@ -29,7 +29,7 @@ pub enum DryexecStatus {
 /// Ownership: allocated by the library and owned by the caller. Release with `dryexec_error_free`.
 /// Returned strings remain valid until `dryexec_error_free` is called.
 pub struct DryexecError {
-    code: DryexecStatus,
+    pub(crate) code: DryexecStatus,
     message: CString,
     syscall_nr: u32,
     instruction_pointer: u64,
@@ -94,9 +94,7 @@ impl DryexecError {
                     message: sanitize_cstring(&reason),
                     syscall_nr: 0,
                     instruction_pointer: 0,
-                    recovery_journal_path: journal_path
-                        .as_deref()
-                        .map(|p| sanitize_cstring(&p.to_string_lossy())),
+                    recovery_journal_path: path_to_cstring_opt(journal_path.as_deref()),
                 }
             }
         }
@@ -104,13 +102,17 @@ impl DryexecError {
 }
 
 pub(crate) fn sanitize_cstring(raw: &str) -> CString {
-    if !raw.as_bytes().contains(&0)
-        && let Ok(cstr) = CString::new(raw)
-    {
-        return cstr;
-    }
-    let filtered: Vec<u8> = raw.as_bytes().iter().copied().filter(|&b| b != 0).collect();
-    CString::new(filtered).unwrap_or_default()
+    CString::new(raw).unwrap_or_else(|_| {
+        let filtered: Vec<u8> = raw.as_bytes().iter().copied().filter(|&b| b != 0).collect();
+        CString::new(filtered).unwrap_or_default()
+    })
+}
+
+pub(crate) fn write_trial_error(out_err: *mut *mut DryexecError, err: TrialError) -> DryexecStatus {
+    let c_err = DryexecError::from_trial_error(err);
+    let code = c_err.code;
+    write_error_out(out_err, c_err);
+    code
 }
 
 pub(crate) fn write_error_out(out_err: *mut *mut DryexecError, err: DryexecError) {
@@ -132,7 +134,7 @@ pub(crate) fn clear_error_out(out_err: *mut *mut DryexecError) {
     }
 }
 
-pub(crate) fn path_to_cstring_opt(path: Option<PathBuf>) -> Option<CString> {
+pub(crate) fn path_to_cstring_opt(path: Option<&Path>) -> Option<CString> {
     path.map(|p| sanitize_cstring(&p.to_string_lossy()))
 }
 

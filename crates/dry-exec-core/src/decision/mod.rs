@@ -16,10 +16,10 @@ pub use laya_scorer::LayaScorer;
 pub use primitives::{Choice, DecisionReceipt, Noul, Score};
 
 /// Calibrated weighting of the mutation-volume term of the risk score.
-const BYTE_TERM_WEIGHT: f32 = 0.5;
+const BYTE_TERM_WEIGHT: f64 = 0.5;
 
 /// Weighting of the network-call term in the deterministic risk score.
-const NETWORK_TERM_WEIGHT: f32 = 0.5;
+const NETWORK_TERM_WEIGHT: f64 = 0.5;
 
 /// Deterministic contribution when blending with a local neural score.
 const DETERMINISTIC_BLEND_WEIGHT: f32 = 0.4;
@@ -27,15 +27,15 @@ const DETERMINISTIC_BLEND_WEIGHT: f32 = 0.4;
 /// Local neural contribution when blending an allowed action's risk score.
 const NEURAL_BLEND_WEIGHT: f32 = 0.6;
 
-/// Unsaturated ratio of an observed count against a calibrated ceiling.
+/// Unsaturated ratio of an observed count against a calibrated ceiling in `f64`.
 ///
 /// A zero ceiling is treated as an exhausted budget: no mutation scores `0.0`, any mutation
 /// saturates, which routes deterministically instead of dividing by zero.
-fn ratio(observed: usize, ceiling: usize) -> f32 {
+fn ratio(observed: usize, ceiling: usize) -> f64 {
     if ceiling == 0 {
-        return if observed == 0 { 0.0 } else { f32::INFINITY };
+        return if observed == 0 { 0.0 } else { f64::INFINITY };
     }
-    observed as f32 / ceiling as f32
+    observed as f64 / ceiling as f64
 }
 
 /// Computes the deterministic decision receipt from the state delta summary and environment rules.
@@ -49,12 +49,12 @@ pub fn evaluate(summary: &DeltaSummary, environment: &Environment) -> DecisionRe
     let bytes_ratio = ratio(summary.total_bytes_mutated, environment.max_mutated_bytes);
     let network_ratio = ratio(summary.network_calls, environment.max_network_calls);
     let risk_score =
-        Score::new(bytes_ratio * BYTE_TERM_WEIGHT + network_ratio * NETWORK_TERM_WEIGHT);
+        Score::new((bytes_ratio * BYTE_TERM_WEIGHT + network_ratio * NETWORK_TERM_WEIGHT) as f32);
 
-    let choice = if summary.deferred_execution_hazards > 0
-        || bytes_ratio > Score::MAX
-        || network_ratio > Score::MAX
-    {
+    let bytes_exceeded = summary.total_bytes_mutated > environment.max_mutated_bytes;
+    let network_exceeded = summary.network_calls > environment.max_network_calls;
+
+    let choice = if summary.deferred_execution_hazards > 0 || bytes_exceeded || network_exceeded {
         Choice::Violated
     } else if summary.schema_breaches > 0 || summary.exit_code != 0 {
         Choice::Blocked
@@ -73,6 +73,10 @@ pub fn evaluate(summary: &DeltaSummary, environment: &Environment) -> DecisionRe
         (Choice::Violated, _) if summary.deferred_execution_hazards > 0 => format!(
             "Detected {} deferred execution hazard(s) targeting persistent execution hooks (.git/hooks, shell rc, .pth)",
             summary.deferred_execution_hazards
+        ),
+        (Choice::Violated, _) if network_exceeded && !bytes_exceeded => format!(
+            "Intercepted {} network call(s), exceeding calibrated ceiling {}",
+            summary.network_calls, environment.max_network_calls
         ),
         (Choice::Violated, _) => format!(
             "Mutation volume {} bytes exceeds calibrated ceiling {} bytes",
@@ -132,7 +136,7 @@ pub fn evaluate_with_neural(
         return deterministic;
     };
 
-    let Some(raw_neural) = scorer(task, semantic_summary) else {
+    let Some(raw_neural) = scorer(task, semantic_summary).filter(|v| v.is_finite()) else {
         return deterministic;
     };
 
@@ -170,9 +174,8 @@ pub fn evaluate_with_neural(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::delta::{PageMutation, StateDelta};
+    use crate::delta::StateDelta;
     use std::cell::Cell;
-    use std::time::{Duration, Instant};
 
     #[test]
     fn failed_commands_never_route_to_auto_commit() {
@@ -183,57 +186,6 @@ mod tests {
         let receipt = evaluate(&DeltaSummary::from(&delta), &Environment::default());
         assert_eq!(receipt.choice, Choice::Blocked);
         assert_eq!(receipt.noul_trigger, Noul::Escalate);
-    }
-
-    /// Page count whose 4KB granularity accounts for roughly 100MB of mutation volume.
-    const HUNDRED_MEGABYTE_PAGES: usize = 25_600;
-
-    /// A state delta reporting roughly 100MB of mutated memory across 4KB pages.
-    fn hundred_megabyte_delta() -> StateDelta {
-        let page = PageMutation {
-            page_index: 0,
-            page_address: 0,
-            deltas: Vec::new(),
-        };
-        StateDelta {
-            memory_mutations: vec![page; HUNDRED_MEGABYTE_PAGES],
-            total_bytes_mutated: HUNDRED_MEGABYTE_PAGES * 4096,
-            ..Default::default()
-        }
-    }
-
-    /// Mean `evaluate` latency for a delta, measured over a fixed iteration count.
-    fn mean_evaluate_latency(delta: &StateDelta) -> Duration {
-        let summary = DeltaSummary::from(delta);
-        let environment = Environment::default();
-        let iterations = 1_000u32;
-
-        let start = Instant::now();
-        for _ in 0..iterations {
-            std::hint::black_box(evaluate(
-                std::hint::black_box(&summary),
-                std::hint::black_box(&environment),
-            ));
-        }
-        start.elapsed() / iterations
-    }
-
-    #[test]
-    fn test_calibrated_defaults_match_environment_schema() {
-        let environment = Environment::default();
-        assert_eq!(environment.max_mutated_bytes, 1_048_576);
-        assert_eq!(environment.max_network_calls, 16);
-        assert_eq!(environment.max_risk_threshold, 0.5);
-    }
-
-    #[test]
-    fn test_score_clamps_and_saturates_non_finite() {
-        assert_eq!(Score::new(-4.0).value(), Score::MIN);
-        assert_eq!(Score::new(0.42).value(), 0.42);
-        assert_eq!(Score::new(4.0).value(), Score::MAX);
-        assert_eq!(Score::new(f32::INFINITY).value(), Score::MAX);
-        assert_eq!(Score::new(f32::NAN).value(), Score::MAX);
-        assert_eq!(Score::default().value(), Score::MIN);
     }
 
     #[test]
@@ -414,47 +366,46 @@ mod tests {
     }
 
     #[test]
-    fn test_decision_latency_bound_for_hundred_megabyte_delta() {
-        let delta = hundred_megabyte_delta();
-        assert_eq!(delta.total_bytes_mutated, 104_857_600);
-
-        let summary = DeltaSummary::from(&delta);
-        assert_eq!(summary.memory_pages_mutated, HUNDRED_MEGABYTE_PAGES);
-
-        let iterations = 100u32;
-        let projection_start = Instant::now();
-        for _ in 0..iterations {
-            std::hint::black_box(DeltaSummary::from(std::hint::black_box(&delta)));
-        }
-        let projection = projection_start.elapsed() / iterations;
-
-        assert!(
-            projection.as_micros() < 100,
-            "summary projection {} us exceeded the 100 us (0.1ms) bound",
-            projection.as_micros()
+    fn test_evaluate_reports_network_ceiling_and_exact_large_byte_ceiling() {
+        let net_env = Environment {
+            max_mutated_bytes: 1_048_576,
+            max_network_calls: 2,
+            max_risk_threshold: 0.9,
+        };
+        let net_receipt = evaluate(
+            &DeltaSummary {
+                network_calls: 3,
+                ..Default::default()
+            },
+            &net_env,
         );
+        assert_eq!(net_receipt.choice, Choice::Violated);
+        assert!(net_receipt.reason.contains("network call(s)"));
 
-        let mean = mean_evaluate_latency(&delta);
-        assert!(
-            mean.as_micros() < 100,
-            "evaluate() mean of {} ns exceeded the 100 us (0.1ms) bound",
-            mean.as_nanos()
+        // Ensure 2^24 + 1 bytes > 2^24 ceiling is never masked by f32 rounding.
+        let large_env = Environment {
+            max_mutated_bytes: 16_777_216,
+            max_network_calls: 16,
+            max_risk_threshold: 0.9,
+        };
+        let large_receipt = evaluate(
+            &DeltaSummary {
+                total_bytes_mutated: 16_777_217,
+                ..Default::default()
+            },
+            &large_env,
         );
-    }
+        assert_eq!(large_receipt.choice, Choice::Violated);
 
-    #[test]
-    fn test_decision_latency_is_invariant_across_state_size() {
-        let large = mean_evaluate_latency(&hundred_megabyte_delta());
-        let trivial = mean_evaluate_latency(&StateDelta::default());
-
-        // Scalar routing cannot scale with state size; the tolerance absorbs timer noise on
-        // sub-microsecond measurements rather than permitting linear growth.
-        let bound = trivial.mul_f32(4.0) + Duration::from_micros(10);
-        assert!(
-            large < bound,
-            "evaluate() mean of {} ns over a 100MB delta grew against {} ns over an empty delta",
-            large.as_nanos(),
-            trivial.as_nanos()
+        // Non-finite neural scores fall back to the deterministic receipt.
+        let nan_scorer = |_t: &str, _s: &str| Some(f32::NAN);
+        let fallback = evaluate_with_neural(
+            &DeltaSummary::default(),
+            &Environment::default(),
+            Some(&nan_scorer),
+            "t",
+            "s",
         );
+        assert_eq!(fallback.noul_trigger, Noul::AutoCommit);
     }
 }

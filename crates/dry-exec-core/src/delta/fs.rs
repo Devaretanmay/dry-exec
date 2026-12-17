@@ -5,16 +5,13 @@ use crate::delta::types::{ByteDelta, FsCaptureInfo, FsMutation};
 use crate::error::DeltaError;
 use std::collections::HashMap;
 use std::io::Read;
+use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
 
-/// POSIX file-type mask (`S_IFMT`) normalized to `u32` for portable mode inspection.
-const S_IFMT: u32 = 0o170000;
-
-/// POSIX directory file-type bits (`S_IFDIR`).
-const S_IFDIR: u32 = 0o040000;
-
-/// POSIX symbolic-link file-type bits (`S_IFLNK`).
-const S_IFLNK: u32 = 0o120000;
+const S_IFMT: u32 = libc::S_IFMT as u32;
+const S_IFDIR: u32 = libc::S_IFDIR as u32;
+const S_IFLNK: u32 = libc::S_IFLNK as u32;
+const S_IFREG: u32 = libc::S_IFREG as u32;
 
 /// Default upper bound on bytes captured per version of a modified file (8 MiB).
 pub const MAX_DIFF_CAPTURE_BYTES: u64 = 8 * 1024 * 1024;
@@ -40,11 +37,15 @@ impl FsSnapshot {
     /// Capture baseline inode metadata across the designated root directory.
     pub fn capture(root: &Path) -> Result<Self, DeltaError> {
         let mut records = HashMap::new();
-        if root.exists() {
-            traverse_dir(root, root, &mut records)?;
-        }
+        let captured_root = if root.exists() {
+            let resolved = std::fs::canonicalize(root).unwrap_or_else(|_| root.to_path_buf());
+            traverse_dir(&resolved, &resolved, &mut records)?;
+            resolved
+        } else {
+            root.to_path_buf()
+        };
         Ok(Self {
-            root: root.to_path_buf(),
+            root: captured_root,
             records,
         })
     }
@@ -58,11 +59,6 @@ impl FsSnapshot {
             root: root.to_path_buf(),
             records: HashMap::new(),
         }
-    }
-
-    /// Compute deterministic filesystem state delta against post-execution state.
-    pub fn compute_delta(&self) -> Result<Vec<FsMutation>, DeltaError> {
-        self.compute_delta_at_with_limit(&self.root, MAX_DIFF_CAPTURE_BYTES)
     }
 
     /// Compute delta from a mounted view of the same root, such as `/proc/<pid>/root/...`.
@@ -118,18 +114,15 @@ impl FsSnapshot {
                             std::fs::read_link(&current_path).map_err(DeltaError::IoError)?;
                         if previous_target != current_target {
                             let cap = usize::try_from(max_capture_bytes).unwrap_or(usize::MAX);
-                            let full_orig =
-                                previous_target.to_string_lossy().into_owned().into_bytes();
-                            let full_mut =
-                                current_target.to_string_lossy().into_owned().into_bytes();
-                            let orig_len = full_orig.len();
-                            let mut_len = full_mut.len();
-                            let orig = full_orig.into_iter().take(cap).collect::<Vec<_>>();
-                            let mut_bytes = full_mut.into_iter().take(cap).collect::<Vec<_>>();
-                            let truncated = orig.len() < orig_len || mut_bytes.len() < mut_len;
+                            let full_orig = previous_target.as_os_str().as_bytes();
+                            let full_mut = current_target.as_os_str().as_bytes();
+                            let orig = full_orig[..full_orig.len().min(cap)].to_vec();
+                            let mut_bytes = full_mut[..full_mut.len().min(cap)].to_vec();
+                            let truncated =
+                                orig.len() < full_orig.len() || mut_bytes.len() < full_mut.len();
                             let capture = FsCaptureInfo {
-                                original_size: orig_len as u64,
-                                mutated_size: mut_len as u64,
+                                original_size: full_orig.len() as u64,
+                                mutated_size: full_mut.len() as u64,
                                 captured_original_bytes: orig.len(),
                                 captured_mutated_bytes: mut_bytes.len(),
                                 truncated,
@@ -147,6 +140,11 @@ impl FsSnapshot {
                                 capture,
                             });
                         }
+                        continue;
+                    }
+
+                    // Only regular files have diffable byte content; avoid opening FIFOs/sockets/devices.
+                    if current_kind != S_IFREG {
                         continue;
                     }
 
@@ -184,7 +182,7 @@ fn open_regular_nofollow(path: &Path) -> Result<Option<(std::fs::File, u64)>, De
 
     let file = match std::fs::OpenOptions::new()
         .read(true)
-        .custom_flags(libc::O_NOFOLLOW)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
         .open(path)
     {
         Ok(f) => f,
@@ -235,7 +233,7 @@ fn diff_file_bytes(
         let p_n = if prev_eof {
             0
         } else {
-            let n = read_chunk_retry(&mut prev_file, &mut prev_buf).map_err(DeltaError::IoError)?;
+            let n = read_full_chunk(&mut prev_file, &mut prev_buf).map_err(DeltaError::IoError)?;
             if n == 0 {
                 prev_eof = true;
             } else {
@@ -251,7 +249,7 @@ fn diff_file_bytes(
         let c_n = if curr_eof {
             0
         } else {
-            let n = read_chunk_retry(&mut curr_file, &mut curr_buf).map_err(DeltaError::IoError)?;
+            let n = read_full_chunk(&mut curr_file, &mut curr_buf).map_err(DeltaError::IoError)?;
             if n == 0 {
                 curr_eof = true;
             } else {
@@ -299,14 +297,19 @@ fn diff_file_bytes(
     )))
 }
 
-fn read_chunk_retry(file: &mut std::fs::File, buf: &mut [u8]) -> std::io::Result<usize> {
-    loop {
-        match file.read(buf) {
-            Ok(n) => return Ok(n),
+/// Read up to `buf.len()` bytes (only returning fewer when EOF is reached) so short reads on
+/// matching files never spuriously trigger `p_n != c_n`.
+fn read_full_chunk(file: &mut std::fs::File, buf: &mut [u8]) -> std::io::Result<usize> {
+    let mut filled = 0usize;
+    while filled < buf.len() {
+        match file.read(&mut buf[filled..]) {
+            Ok(0) => break,
+            Ok(n) => filled += n,
             Err(err) if err.kind() == std::io::ErrorKind::Interrupted => continue,
             Err(err) => return Err(err),
         }
     }
+    Ok(filled)
 }
 
 /// Recursively traverses a directory via `symlink_metadata`.
@@ -493,5 +496,24 @@ mod tests {
             }
             other => panic!("expected modified, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn content_diff_skips_named_pipes_without_blocking() {
+        let baseline = tempdir().expect("baseline");
+        let current = tempdir().expect("current");
+        let fifo_a =
+            std::ffi::CString::new(baseline.path().join("pipe").to_str().unwrap()).unwrap();
+        let fifo_b = std::ffi::CString::new(current.path().join("pipe").to_str().unwrap()).unwrap();
+        // SAFETY: Valid C strings for creating temporary test FIFOs inside `tempdir`.
+        unsafe {
+            assert_eq!(libc::mkfifo(fifo_a.as_ptr(), 0o600), 0);
+            assert_eq!(libc::mkfifo(fifo_b.as_ptr(), 0o600), 0);
+        }
+        let snapshot = FsSnapshot::capture(baseline.path()).expect("snapshot");
+        let mutations = snapshot
+            .compute_delta_at(current.path())
+            .expect("compute delta with FIFO");
+        assert!(mutations.is_empty());
     }
 }

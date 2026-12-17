@@ -111,26 +111,7 @@ impl Default for NamespaceFlags {
 impl NamespaceFlags {
     /// Convert to nix CloneFlags representation.
     pub fn to_clone_flags(self) -> CloneFlags {
-        let mut flags = CloneFlags::empty();
-        if self.contains(Self::PID) {
-            flags |= CloneFlags::CLONE_NEWPID;
-        }
-        if self.contains(Self::NET) {
-            flags |= CloneFlags::CLONE_NEWNET;
-        }
-        if self.contains(Self::MOUNT) {
-            flags |= CloneFlags::CLONE_NEWNS;
-        }
-        if self.contains(Self::IPC) {
-            flags |= CloneFlags::CLONE_NEWIPC;
-        }
-        if self.contains(Self::UTS) {
-            flags |= CloneFlags::CLONE_NEWUTS;
-        }
-        if self.contains(Self::USER) {
-            flags |= CloneFlags::CLONE_NEWUSER;
-        }
-        flags
+        CloneFlags::from_bits_truncate(self.0 as _)
     }
 
     /// Disassociate the calling thread's execution layer namespaces.
@@ -160,9 +141,16 @@ pub fn user_namespace_supported() -> bool {
             libc::_exit(if rc == 0 { 0 } else { 1 });
         }
         let mut status = 0;
-        if libc::waitpid(pid, &mut status, 0) < 0 {
-            return false;
+        loop {
+            let rc = libc::waitpid(pid, &mut status, 0);
+            if rc >= 0 {
+                break libc::WIFEXITED(status) && libc::WEXITSTATUS(status) == 0;
+            }
+            if std::io::Error::last_os_error().kind() != std::io::ErrorKind::Interrupted {
+                libc::kill(pid, libc::SIGKILL);
+                let _ = libc::waitpid(pid, &mut status, 0);
+                break false;
+            }
         }
-        libc::WIFEXITED(status) && libc::WEXITSTATUS(status) == 0
     })
 }
