@@ -43,11 +43,12 @@ int main(int argc, char **argv) {
     }
 
     size_t count = dryexec_trial_fs_mutation_count(trial);
+    const char *reason = dryexec_trial_decision_reason(trial);
     printf("exit_code=%d mutations=%zu risk=%.2f reason=%s\n",
            dryexec_trial_exit_code(trial),
            count,
            (double)dryexec_trial_decision_risk_score(trial),
-           dryexec_trial_decision_reason(trial));
+           reason != NULL ? reason : "(none)");
 
     for (size_t i = 0; i < count; i++) {
         printf("  [%s] %s\n",
@@ -66,7 +67,14 @@ int main(int argc, char **argv) {
         }
         printf("Committed trial changes.\n");
     } else {
-        dryexec_trial_rollback(trial, &err);
+        if (dryexec_trial_rollback(trial, &err) != DRYEXEC_STATUS_OK) {
+            fprintf(stderr, "Rollback failed (%d): %s\n",
+                    (int)dryexec_error_code(err),
+                    dryexec_error_message(err));
+            dryexec_error_free(err);
+            dryexec_trial_free(trial);
+            return 1;
+        }
         dryexec_error_free(err);
         printf("Discarded non-auto-committable trial.\n");
     }

@@ -110,9 +110,91 @@ pub struct DryexecTrialOptions {
     pub reserved: [u64; 8],
 }
 
+/// Mirror of `DryexecTrialOptions` using plain integer primitives so reading arbitrary C caller
+/// bytes cannot materialize an invalid `enum` discriminant or `bool` bit-pattern before validation.
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct RawTrialOptions {
+    abi_version: u32,
+    struct_size: u32,
+    workspace_dir: *const c_char,
+    argv: *const *const c_char,
+    argc: usize,
+    max_mutated_bytes: u64,
+    max_network_calls: u64,
+    auto_commit_threshold: f32,
+    minimum_security_level: u32,
+    rootless: u8,
+    timeout_ms: u64,
+    max_stdout_bytes: u64,
+    max_stderr_bytes: u64,
+    max_workspace_bytes: u64,
+    max_capture_bytes: u64,
+    max_processes: u64,
+    tracked_memory_bytes: u64,
+    enforced_memory_limit_bytes: u64,
+    mock_endpoints: *const DryexecMockEndpoint,
+    mock_endpoint_count: usize,
+    reserved: [u64; 8],
+}
+
+const _: () = {
+    assert!(std::mem::size_of::<RawTrialOptions>() == std::mem::size_of::<DryexecTrialOptions>());
+    assert!(std::mem::align_of::<RawTrialOptions>() == std::mem::align_of::<DryexecTrialOptions>());
+    assert!(
+        std::mem::offset_of!(RawTrialOptions, minimum_security_level)
+            == std::mem::offset_of!(DryexecTrialOptions, minimum_security_level)
+    );
+    assert!(
+        std::mem::offset_of!(RawTrialOptions, rootless)
+            == std::mem::offset_of!(DryexecTrialOptions, rootless)
+    );
+};
+
+impl TryFrom<u32> for DryexecSecurityLevel {
+    type Error = ();
+
+    fn try_from(raw: u32) -> Result<Self, ()> {
+        match raw {
+            0 => Ok(Self::None),
+            1 => Ok(Self::Process),
+            2 => Ok(Self::UsernsLandlock),
+            3 => Ok(Self::Gvisor),
+            4 => Ok(Self::Microvm),
+            _ => Err(()),
+        }
+    }
+}
+
 /// Minimum options prefix size required for backwards-compatible v1 callers.
 const MIN_V1_OPTIONS_SIZE: usize =
     std::mem::offset_of!(DryexecTrialOptions, max_network_calls) + std::mem::size_of::<u64>();
+
+fn default_raw_options() -> RawTrialOptions {
+    RawTrialOptions {
+        abi_version: DRYEXEC_ABI_VERSION,
+        struct_size: std::mem::size_of::<RawTrialOptions>() as u32,
+        workspace_dir: std::ptr::null(),
+        argv: std::ptr::null(),
+        argc: 0,
+        max_mutated_bytes: DEFAULT_MAX_MUTATED_BYTES as u64,
+        max_network_calls: DEFAULT_MAX_NETWORK_CALLS as u64,
+        auto_commit_threshold: DEFAULT_AUTO_COMMIT_THRESHOLD,
+        minimum_security_level: DryexecSecurityLevel::Process as u32,
+        rootless: 0,
+        timeout_ms: DEFAULT_TIMEOUT_MS,
+        max_stdout_bytes: DEFAULT_STDIO_CAPTURE_BYTES as u64,
+        max_stderr_bytes: DEFAULT_STDIO_CAPTURE_BYTES as u64,
+        max_workspace_bytes: 0,
+        max_capture_bytes: MAX_DIFF_CAPTURE_BYTES,
+        max_processes: 0,
+        tracked_memory_bytes: 0,
+        enforced_memory_limit_bytes: 0,
+        mock_endpoints: std::ptr::null(),
+        mock_endpoint_count: 0,
+        reserved: [0; 8],
+    }
+}
 
 fn default_options() -> DryexecTrialOptions {
     DryexecTrialOptions {
@@ -152,12 +234,14 @@ pub extern "C" fn dryexec_trial_options_init(
         return DryexecStatus::InvalidArgument;
     }
     let full_size = std::mem::size_of::<DryexecTrialOptions>();
-    if struct_size < MIN_V1_OPTIONS_SIZE || struct_size > full_size {
+    if struct_size != MIN_V1_OPTIONS_SIZE && struct_size != full_size {
         return DryexecStatus::AbiMismatch;
     }
     let mut defaults = default_options();
     defaults.abi_version = DRYEXEC_ABI_VERSION;
     defaults.struct_size = struct_size as u32;
+    // SAFETY: Caller provides at least `struct_size` writable bytes at `opts`, and `struct_size`
+    // is verified to be either `MIN_V1_OPTIONS_SIZE` or `size_of::<DryexecTrialOptions>()`.
     unsafe {
         std::ptr::copy_nonoverlapping(
             (&defaults as *const DryexecTrialOptions).cast::<u8>(),
@@ -195,7 +279,9 @@ pub(crate) fn parse_trial_options(
     }
 
     let raw_bytes = opts.cast::<u8>();
+    // SAFETY: Non-NULL `opts` begins with `abi_version` and `struct_size` per v1+ header contract.
     let abi_version = unsafe { std::ptr::read_unaligned(raw_bytes.cast::<u32>()) };
+    // SAFETY: Reading `struct_size` header field at fixed offset within v1+ header.
     let struct_size = unsafe {
         std::ptr::read_unaligned(
             raw_bytes
@@ -206,26 +292,27 @@ pub(crate) fn parse_trial_options(
 
     let full_size = std::mem::size_of::<DryexecTrialOptions>();
     if abi_version != DRYEXEC_ABI_VERSION
-        || struct_size < MIN_V1_OPTIONS_SIZE
-        || struct_size > full_size
+        || (struct_size != MIN_V1_OPTIONS_SIZE && struct_size != full_size)
     {
         write_error_out(
             out_err,
             DryexecError::from_parts(
                 DryexecStatus::AbiMismatch,
                 format!(
-                    "Incompatible DryexecTrialOptions ABI/size (got abi={abi_version}, size={struct_size}; expected abi={DRYEXEC_ABI_VERSION}, size in [{MIN_V1_OPTIONS_SIZE}, {full_size}])"
+                    "Incompatible DryexecTrialOptions ABI/size (got abi={abi_version}, size={struct_size}; expected abi={DRYEXEC_ABI_VERSION}, size in {{{MIN_V1_OPTIONS_SIZE}, {full_size}}})"
                 ),
             ),
         );
         return Err(DryexecStatus::AbiMismatch);
     }
 
-    let mut local = default_options();
+    let mut local = default_raw_options();
+    // SAFETY: Copying into POD `RawTrialOptions` avoids UB on invalid C `enum` / `bool` bytes;
+    // `struct_size` was validated above against the caller's struct prefix size.
     unsafe {
         std::ptr::copy_nonoverlapping(
             raw_bytes,
-            (&mut local as *mut DryexecTrialOptions).cast::<u8>(),
+            (&mut local as *mut RawTrialOptions).cast::<u8>(),
             struct_size,
         );
     }
@@ -239,6 +326,49 @@ pub(crate) fn parse_trial_options(
             ),
         );
         return Err(DryexecStatus::AbiMismatch);
+    }
+
+    let security_level =
+        DryexecSecurityLevel::try_from(local.minimum_security_level).map_err(|()| {
+            write_error_out(
+                out_err,
+                DryexecError::from_parts(
+                    DryexecStatus::InvalidArgument,
+                    format!(
+                        "Invalid minimum_security_level discriminant: {}",
+                        local.minimum_security_level
+                    ),
+                ),
+            );
+            DryexecStatus::InvalidArgument
+        })?;
+
+    if local.rootless > 1 {
+        write_error_out(
+            out_err,
+            DryexecError::from_parts(
+                DryexecStatus::InvalidArgument,
+                format!("Invalid rootless boolean byte: {}", local.rootless),
+            ),
+        );
+        return Err(DryexecStatus::InvalidArgument);
+    }
+    let rootless = local.rootless == 1;
+
+    if !local.auto_commit_threshold.is_finite()
+        || !(0.0..=1.0).contains(&local.auto_commit_threshold)
+    {
+        write_error_out(
+            out_err,
+            DryexecError::from_parts(
+                DryexecStatus::InvalidArgument,
+                format!(
+                    "auto_commit_threshold must be finite in [0.0, 1.0], got {}",
+                    local.auto_commit_threshold
+                ),
+            ),
+        );
+        return Err(DryexecStatus::InvalidArgument);
     }
 
     let workspace_dir = if local.workspace_dir.is_null() {
@@ -268,9 +398,20 @@ pub(crate) fn parse_trial_options(
         );
         return Err(DryexecStatus::InvalidArgument);
     }
+    if local.argc > (isize::MAX as usize / std::mem::size_of::<*const c_char>()) {
+        write_error_out(
+            out_err,
+            DryexecError::from_parts(
+                DryexecStatus::InvalidArgument,
+                "argc exceeds addressable range",
+            ),
+        );
+        return Err(DryexecStatus::InvalidArgument);
+    }
 
     let mut argv = Vec::with_capacity(local.argc);
     for idx in 0..local.argc {
+        // SAFETY: `local.argv` points to at least `local.argc` entries verified above.
         let arg_ptr = unsafe { *local.argv.add(idx) };
         if arg_ptr.is_null() {
             write_error_out(
@@ -296,12 +437,23 @@ pub(crate) fn parse_trial_options(
             );
             return Err(DryexecStatus::InvalidArgument);
         }
+        if local.mock_endpoint_count
+            > (isize::MAX as usize / std::mem::size_of::<DryexecMockEndpoint>())
+        {
+            write_error_out(
+                out_err,
+                DryexecError::from_parts(
+                    DryexecStatus::InvalidArgument,
+                    "mock_endpoint_count exceeds addressable range",
+                ),
+            );
+            return Err(DryexecStatus::InvalidArgument);
+        }
         let mut schema = NetworkMockSchema::new();
         for idx in 0..local.mock_endpoint_count {
+            // SAFETY: `local.mock_endpoints` points to `local.mock_endpoint_count` structs.
             let ep = unsafe { &*local.mock_endpoints.add(idx) };
-            if ep.struct_size != 0
-                && ep.struct_size as usize != std::mem::size_of::<DryexecMockEndpoint>()
-            {
+            if ep.struct_size as usize != std::mem::size_of::<DryexecMockEndpoint>() {
                 write_error_out(
                     out_err,
                     DryexecError::from_parts(
@@ -330,16 +482,17 @@ pub(crate) fn parse_trial_options(
             };
             let body = if ep.body_len == 0 {
                 Vec::new()
-            } else if ep.body.is_null() {
+            } else if ep.body.is_null() || ep.body_len > isize::MAX as usize {
                 write_error_out(
                     out_err,
                     DryexecError::from_parts(
                         DryexecStatus::InvalidArgument,
-                        format!("mock_endpoints[{idx}] body is NULL with body_len > 0"),
+                        format!("mock_endpoints[{idx}] invalid body pointer/length"),
                     ),
                 );
                 return Err(DryexecStatus::InvalidArgument);
             } else {
+                // SAFETY: `ep.body` is non-NULL with `ep.body_len <= isize::MAX`.
                 unsafe { std::slice::from_raw_parts(ep.body, ep.body_len) }.to_vec()
             };
 
@@ -362,19 +515,34 @@ pub(crate) fn parse_trial_options(
         None
     };
 
+    let convert_u64 = |val: u64, field: &str| -> Result<usize, DryexecStatus> {
+        usize::try_from(val).map_err(|_| {
+            write_error_out(
+                out_err,
+                DryexecError::from_parts(
+                    DryexecStatus::InvalidArgument,
+                    format!("{field} ({val}) overflows platform usize"),
+                ),
+            );
+            DryexecStatus::InvalidArgument
+        })
+    };
+
     let mut cfg = TrialConfig::new(workspace_dir, argv);
     cfg.mock_endpoints = mock_endpoints;
-    cfg.max_mutated_bytes = usize::try_from(local.max_mutated_bytes).unwrap_or(usize::MAX);
-    cfg.max_network_calls = usize::try_from(local.max_network_calls).unwrap_or(usize::MAX);
+    cfg.max_mutated_bytes = convert_u64(local.max_mutated_bytes, "max_mutated_bytes")?;
+    cfg.max_network_calls = convert_u64(local.max_network_calls, "max_network_calls")?;
     cfg.auto_commit_threshold = local.auto_commit_threshold;
-    cfg.minimum_security_level = local.minimum_security_level.into();
-    cfg.rootless = local.rootless;
+    cfg.minimum_security_level = security_level.into();
+    cfg.rootless = rootless;
     cfg.limits = ResourceLimits {
         timeout_ms: (local.timeout_ms > 0).then_some(local.timeout_ms),
         max_stdout_bytes: (local.max_stdout_bytes > 0)
-            .then_some(usize::try_from(local.max_stdout_bytes).unwrap_or(usize::MAX)),
+            .then(|| convert_u64(local.max_stdout_bytes, "max_stdout_bytes"))
+            .transpose()?,
         max_stderr_bytes: (local.max_stderr_bytes > 0)
-            .then_some(usize::try_from(local.max_stderr_bytes).unwrap_or(usize::MAX)),
+            .then(|| convert_u64(local.max_stderr_bytes, "max_stderr_bytes"))
+            .transpose()?,
         max_workspace_bytes: (local.max_workspace_bytes > 0).then_some(local.max_workspace_bytes),
         max_capture_bytes: if local.max_capture_bytes > 0 {
             local.max_capture_bytes
@@ -382,7 +550,7 @@ pub(crate) fn parse_trial_options(
             MAX_DIFF_CAPTURE_BYTES
         },
         max_processes: (local.max_processes > 0).then_some(local.max_processes),
-        tracked_memory_bytes: usize::try_from(local.tracked_memory_bytes).unwrap_or(usize::MAX),
+        tracked_memory_bytes: convert_u64(local.tracked_memory_bytes, "tracked_memory_bytes")?,
         enforced_memory_limit_bytes: (local.enforced_memory_limit_bytes > 0)
             .then_some(local.enforced_memory_limit_bytes),
     };
@@ -395,6 +563,7 @@ fn cstr_to_utf8(
     label: &str,
     out_err: *mut *mut DryexecError,
 ) -> Result<String, DryexecStatus> {
+    // SAFETY: Every call site checks `!ptr.is_null()` before invoking `cstr_to_utf8`.
     let raw = unsafe { CStr::from_ptr(ptr) };
     raw.to_str().map(str::to_string).map_err(|e| {
         write_error_out(

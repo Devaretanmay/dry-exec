@@ -121,7 +121,8 @@ pub(crate) struct CNetworkView {
 /// Ownership: allocated by `dryexec_trial_run`; release via `dryexec_trial_free`.
 /// Calling `dryexec_trial_free` on a `PendingReview` handle automatically rolls back scratch state.
 /// Thread safety: read inspection getters require synchronization against `dryexec_trial_free`;
-/// `commit`/`rollback` serialize internally.
+/// concurrent mutating transitions (`commit`/`rollback`) detect in-progress commits and reject
+/// invalid state transitions with `DryexecStatus::InvalidState`.
 pub struct DryexecTrial {
     pub(crate) inner: TrialHandle,
     pub(crate) fs_views: Vec<CFsMutationView>,
@@ -242,6 +243,7 @@ pub extern "C" fn dryexec_trial_run(
             );
             return DryexecStatus::InvalidArgument;
         }
+        // SAFETY: `out_trial` was validated non-NULL on entry.
         unsafe {
             *out_trial = std::ptr::null_mut();
         }
@@ -254,6 +256,7 @@ pub extern "C" fn dryexec_trial_run(
         match run_workspace_trial(&cfg) {
             Ok(handle) => {
                 let c_trial = Box::new(DryexecTrial::new(handle));
+                // SAFETY: `out_trial` was validated non-NULL on entry.
                 unsafe {
                     *out_trial = Box::into_raw(c_trial);
                 }
@@ -284,10 +287,13 @@ pub extern "C" fn dryexec_trial_run(
 }
 
 /// Commit staged workspace changes using journaled recovery semantics and authorization checks.
+///
+/// `authorization` must be `DRYEXEC_COMMIT_AUTHORIZATION_NORMAL` (`0`) or
+/// `DRYEXEC_COMMIT_AUTHORIZATION_APPROVE_ESCALATED` (`1`).
 #[unsafe(no_mangle)]
 pub extern "C" fn dryexec_trial_commit(
     trial: *mut DryexecTrial,
-    authorization: DryexecCommitAuthorization,
+    authorization: u32,
     out_err: *mut *mut DryexecError,
 ) -> DryexecStatus {
     let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
@@ -299,8 +305,23 @@ pub extern "C" fn dryexec_trial_commit(
             );
             return DryexecStatus::InvalidArgument;
         }
+        let auth = match authorization {
+            0 => DryexecCommitAuthorization::Normal,
+            1 => DryexecCommitAuthorization::ApproveEscalated,
+            other => {
+                write_error_out(
+                    out_err,
+                    DryexecError::from_parts(
+                        DryexecStatus::InvalidArgument,
+                        format!("Invalid commit authorization code: {other}"),
+                    ),
+                );
+                return DryexecStatus::InvalidArgument;
+            }
+        };
+        // SAFETY: Non-NULL `trial` points to an initialized `DryexecTrial` handle owned by caller.
         let trial_ref = unsafe { &*trial };
-        match trial_ref.inner.commit(authorization.into()) {
+        match trial_ref.inner.commit(auth.into()) {
             Ok(()) => DryexecStatus::Ok,
             Err(err) => {
                 let c_err = DryexecError::from_trial_error(err);
@@ -341,6 +362,7 @@ pub extern "C" fn dryexec_trial_rollback(
             );
             return DryexecStatus::InvalidArgument;
         }
+        // SAFETY: Non-NULL `trial` points to a valid `DryexecTrial` handle.
         let trial_ref = unsafe { &*trial };
         match trial_ref.inner.rollback() {
             Ok(()) => DryexecStatus::Ok,
@@ -371,35 +393,46 @@ pub extern "C" fn dryexec_trial_rollback(
 /// Return current trial lifecycle state, or `DryexecTrialState::Failed` if `trial == NULL`.
 #[unsafe(no_mangle)]
 pub extern "C" fn dryexec_trial_state(trial: *const DryexecTrial) -> DryexecTrialState {
-    if trial.is_null() {
-        return DryexecTrialState::Failed;
-    }
-    let trial_ref = unsafe { &*trial };
-    trial_ref.inner.state().into()
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        if trial.is_null() {
+            return DryexecTrialState::Failed;
+        }
+        // SAFETY: Non-NULL `trial` points to a valid live `DryexecTrial`.
+        let trial_ref = unsafe { &*trial };
+        trial_ref.inner.state().into()
+    }))
+    .unwrap_or(DryexecTrialState::Failed)
 }
 
-/// Write a newly allocated recovery journal path string if `state == RecoveryNeeded`, else NULL.
-/// Note: returns NULL cleanly when no journal exists. Free with `dryexec_string_free`.
+/// Return a newly allocated recovery journal path string if `state == RecoveryNeeded`, else NULL.
+/// Free non-NULL returns with `dryexec_string_free`.
 #[unsafe(no_mangle)]
 pub extern "C" fn dryexec_trial_recovery_journal_path(trial: *const DryexecTrial) -> *mut c_char {
-    if trial.is_null() {
-        return std::ptr::null_mut();
-    }
-    let trial_ref = unsafe { &*trial };
-    let path = trial_ref.inner.recovery_journal_path();
-    match path_to_cstring_opt(path) {
-        Some(cstr) => cstr.into_raw(),
-        None => std::ptr::null_mut(),
-    }
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        if trial.is_null() {
+            return std::ptr::null_mut();
+        }
+        // SAFETY: Non-NULL `trial` points to a valid live `DryexecTrial`.
+        let trial_ref = unsafe { &*trial };
+        let path = trial_ref.inner.recovery_journal_path();
+        match path_to_cstring_opt(path) {
+            Some(cstr) => cstr.into_raw(),
+            None => std::ptr::null_mut(),
+        }
+    }))
+    .unwrap_or(std::ptr::null_mut())
 }
 
 /// Free a string returned by `dryexec_*` string-allocating helpers. NULL is a no-op.
 #[unsafe(no_mangle)]
 pub extern "C" fn dryexec_string_free(s: *mut c_char) {
     if !s.is_null() {
-        unsafe {
-            drop(CString::from_raw(s));
-        }
+        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            // SAFETY: Non-NULL `s` was allocated via `CString::into_raw` by `libdryexec`.
+            unsafe {
+                drop(CString::from_raw(s));
+            }
+        }));
     }
 }
 
@@ -415,6 +448,7 @@ pub extern "C" fn dryexec_recover_workspace_journals(
     let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
         clear_error_out(out_err);
         if !out_recovered_count.is_null() {
+            // SAFETY: Non-NULL `out_recovered_count` is a valid writable pointer.
             unsafe {
                 *out_recovered_count = 0;
             }
@@ -429,6 +463,7 @@ pub extern "C" fn dryexec_recover_workspace_journals(
             );
             return DryexecStatus::InvalidArgument;
         }
+        // SAFETY: Non-NULL `workspace_dir` is a valid NUL-terminated C string.
         let ws_str = match unsafe { CStr::from_ptr(workspace_dir) }.to_str() {
             Ok(s) => s,
             Err(e) => {
@@ -445,6 +480,7 @@ pub extern "C" fn dryexec_recover_workspace_journals(
         match recover_workspace_journals(Path::new(ws_str)) {
             Ok(count) => {
                 if !out_recovered_count.is_null() {
+                    // SAFETY: Non-NULL `out_recovered_count` is a valid writable pointer.
                     unsafe {
                         *out_recovered_count = count;
                     }
@@ -483,8 +519,11 @@ pub extern "C" fn dryexec_recover_workspace_journals(
 #[unsafe(no_mangle)]
 pub extern "C" fn dryexec_trial_free(trial: *mut DryexecTrial) {
     if !trial.is_null() {
-        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| unsafe {
-            drop(Box::from_raw(trial));
+        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            // SAFETY: Non-NULL `trial` was created via `Box::into_raw` and is freed once.
+            unsafe {
+                drop(Box::from_raw(trial));
+            }
         }));
     }
 }

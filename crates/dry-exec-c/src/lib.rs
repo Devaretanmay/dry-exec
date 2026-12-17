@@ -48,7 +48,9 @@ use std::os::raw::c_char;
 /// Static NUL-terminated crate version string.
 #[unsafe(no_mangle)]
 pub extern "C" fn dryexec_version() -> *const c_char {
-    c"0.1.0".as_ptr()
+    concat!(env!("CARGO_PKG_VERSION"), "\0")
+        .as_ptr()
+        .cast::<c_char>()
 }
 
 /// Return the compiled `DRYEXEC_ABI_VERSION`.

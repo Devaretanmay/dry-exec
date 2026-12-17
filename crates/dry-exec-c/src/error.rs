@@ -1,11 +1,11 @@
-//! Fixed-width status codes and opaque error handle for libdryexec.
+//! C ABI status codes and opaque error handle for `libdryexec`.
 
 use dry_exec_core::trial::TrialError;
 use std::ffi::CString;
 use std::os::raw::c_char;
 use std::path::PathBuf;
 
-/// Fixed-width result codes returned by all `dryexec_*` status functions.
+/// C ABI result codes returned by all `dryexec_*` status functions.
 #[repr(C)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum DryexecStatus {
@@ -116,6 +116,7 @@ pub(crate) fn sanitize_cstring(raw: &str) -> CString {
 pub(crate) fn write_error_out(out_err: *mut *mut DryexecError, err: DryexecError) {
     if !out_err.is_null() {
         let boxed = Box::new(err);
+        // SAFETY: Caller supplies a valid writable out-pointer when `out_err` is non-NULL.
         unsafe {
             *out_err = Box::into_raw(boxed);
         }
@@ -124,6 +125,7 @@ pub(crate) fn write_error_out(out_err: *mut *mut DryexecError, err: DryexecError
 
 pub(crate) fn clear_error_out(out_err: *mut *mut DryexecError) {
     if !out_err.is_null() {
+        // SAFETY: Caller supplies a valid writable out-pointer when `out_err` is non-NULL.
         unsafe {
             *out_err = std::ptr::null_mut();
         }
@@ -137,59 +139,82 @@ pub(crate) fn path_to_cstring_opt(path: Option<PathBuf>) -> Option<CString> {
 /// Return the status code carried by `err`, or `DryexecStatus::InvalidArgument` if `err == NULL`.
 #[unsafe(no_mangle)]
 pub extern "C" fn dryexec_error_code(err: *const DryexecError) -> DryexecStatus {
-    if err.is_null() {
-        return DryexecStatus::InvalidArgument;
-    }
-    unsafe { (*err).code }
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        if err.is_null() {
+            return DryexecStatus::InvalidArgument;
+        }
+        // SAFETY: Non-NULL `err` was allocated by `libdryexec` and has not yet been freed.
+        unsafe { (*err).code }
+    }))
+    .unwrap_or(DryexecStatus::InternalError)
 }
 
 /// Return a borrowed UTF-8 NUL-terminated error message, or NULL if `err == NULL`.
 /// Valid until `dryexec_error_free(err)`.
 #[unsafe(no_mangle)]
 pub extern "C" fn dryexec_error_message(err: *const DryexecError) -> *const c_char {
-    if err.is_null() {
-        return std::ptr::null();
-    }
-    unsafe { (*err).message.as_ptr() }
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        if err.is_null() {
+            return std::ptr::null();
+        }
+        // SAFETY: Non-NULL `err` points to a valid live `DryexecError`.
+        unsafe { (*err).message.as_ptr() }
+    }))
+    .unwrap_or(std::ptr::null())
 }
 
 /// Return the intercepted syscall number when `code == SyscallViolation`, or 0 otherwise.
 #[unsafe(no_mangle)]
 pub extern "C" fn dryexec_error_syscall_nr(err: *const DryexecError) -> u32 {
-    if err.is_null() {
-        return 0;
-    }
-    unsafe { (*err).syscall_nr }
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        if err.is_null() {
+            return 0;
+        }
+        // SAFETY: Non-NULL `err` points to a valid live `DryexecError`.
+        unsafe { (*err).syscall_nr }
+    }))
+    .unwrap_or(0)
 }
 
 /// Return the instruction pointer when `code == SyscallViolation`, or 0 otherwise.
 #[unsafe(no_mangle)]
 pub extern "C" fn dryexec_error_instruction_pointer(err: *const DryexecError) -> u64 {
-    if err.is_null() {
-        return 0;
-    }
-    unsafe { (*err).instruction_pointer }
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        if err.is_null() {
+            return 0;
+        }
+        // SAFETY: Non-NULL `err` points to a valid live `DryexecError`.
+        unsafe { (*err).instruction_pointer }
+    }))
+    .unwrap_or(0)
 }
 
 /// Return the preserved journal path if commit entered `RecoveryNeeded`, or NULL otherwise.
 #[unsafe(no_mangle)]
 pub extern "C" fn dryexec_error_recovery_journal_path(err: *const DryexecError) -> *const c_char {
-    if err.is_null() {
-        return std::ptr::null();
-    }
-    let err_ref = unsafe { &*err };
-    err_ref
-        .recovery_journal_path
-        .as_ref()
-        .map_or(std::ptr::null(), |s| s.as_ptr())
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        if err.is_null() {
+            return std::ptr::null();
+        }
+        // SAFETY: Non-NULL `err` points to a valid live `DryexecError`.
+        let err_ref = unsafe { &*err };
+        err_ref
+            .recovery_journal_path
+            .as_ref()
+            .map_or(std::ptr::null(), |s| s.as_ptr())
+    }))
+    .unwrap_or(std::ptr::null())
 }
 
 /// Free a `DryexecError` allocated by the library. Passing NULL is a safe no-op.
 #[unsafe(no_mangle)]
 pub extern "C" fn dryexec_error_free(err: *mut DryexecError) {
     if !err.is_null() {
-        unsafe {
-            drop(Box::from_raw(err));
-        }
+        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            // SAFETY: Non-NULL `err` was created via `Box::into_raw` and is freed at most once.
+            unsafe {
+                drop(Box::from_raw(err));
+            }
+        }));
     }
 }

@@ -20,7 +20,7 @@
 #define DRYEXEC_EXPERIMENTAL_ABI 1
 
 /*
- Fixed-width result codes returned by all `dryexec_*` status functions.
+ C ABI result codes returned by all `dryexec_*` status functions.
  */
 typedef enum DryexecStatus {
   DRYEXEC_STATUS_OK = 0,
@@ -48,17 +48,6 @@ typedef enum DryexecSecurityLevel {
   DRYEXEC_SECURITY_LEVEL_GVISOR = 3,
   DRYEXEC_SECURITY_LEVEL_MICROVM = 4,
 } DryexecSecurityLevel;
-
-/*
- Explicit commit authorization mode for `dryexec_trial_commit`.
-
- `ApproveEscalated` authorizes high-risk `Allowed + Escalate` receipts only; `Blocked`,
- `Violated`, and missing decision receipts are never committable through the C API.
- */
-typedef enum DryexecCommitAuthorization {
-  DRYEXEC_COMMIT_AUTHORIZATION_NORMAL = 0,
-  DRYEXEC_COMMIT_AUTHORIZATION_APPROVE_ESCALATED = 1,
-} DryexecCommitAuthorization;
 
 /*
  Lifecycle states exposed over the C ABI.
@@ -103,6 +92,17 @@ typedef enum DryexecNoul {
 } DryexecNoul;
 
 /*
+ Explicit commit authorization mode for `dryexec_trial_commit`.
+
+ `ApproveEscalated` authorizes high-risk `Allowed + Escalate` receipts only; `Blocked`,
+ `Violated`, and missing decision receipts are never committable through the C API.
+ */
+typedef enum DryexecCommitAuthorization {
+  DRYEXEC_COMMIT_AUTHORIZATION_NORMAL = 0,
+  DRYEXEC_COMMIT_AUTHORIZATION_APPROVE_ESCALATED = 1,
+} DryexecCommitAuthorization;
+
+/*
  Opaque error object populated on failed `dryexec_*` calls.
 
  Ownership: allocated by the library and owned by the caller. Release with `dryexec_error_free`.
@@ -116,7 +116,8 @@ typedef struct DryexecError DryexecError;
  Ownership: allocated by `dryexec_trial_run`; release via `dryexec_trial_free`.
  Calling `dryexec_trial_free` on a `PendingReview` handle automatically rolls back scratch state.
  Thread safety: read inspection getters require synchronization against `dryexec_trial_free`;
- `commit`/`rollback` serialize internally.
+ concurrent mutating transitions (`commit`/`rollback`) detect in-progress commits and reject
+ invalid state transitions with `DryexecStatus::InvalidState`.
  */
 typedef struct DryexecTrial DryexecTrial;
 
@@ -233,9 +234,12 @@ enum DryexecStatus dryexec_trial_run(const struct DryexecTrialOptions *opts,
 
 /*
  Commit staged workspace changes using journaled recovery semantics and authorization checks.
+
+ `authorization` must be `DRYEXEC_COMMIT_AUTHORIZATION_NORMAL` (`0`) or
+ `DRYEXEC_COMMIT_AUTHORIZATION_APPROVE_ESCALATED` (`1`).
  */
 enum DryexecStatus dryexec_trial_commit(struct DryexecTrial *trial,
-                                        enum DryexecCommitAuthorization authorization,
+                                        uint32_t authorization,
                                         struct DryexecError **out_err);
 
 /*
@@ -250,8 +254,8 @@ enum DryexecStatus dryexec_trial_rollback(struct DryexecTrial *trial,
 enum DryexecTrialState dryexec_trial_state(const struct DryexecTrial *trial);
 
 /*
- Write a newly allocated recovery journal path string if `state == RecoveryNeeded`, else NULL.
- Note: returns NULL cleanly when no journal exists. Free with `dryexec_string_free`.
+ Return a newly allocated recovery journal path string if `state == RecoveryNeeded`, else NULL.
+ Free non-NULL returns with `dryexec_string_free`.
  */
 char *dryexec_trial_recovery_journal_path(const struct DryexecTrial *trial);
 
@@ -283,7 +287,7 @@ void dryexec_trial_free(struct DryexecTrial *trial);
 int32_t dryexec_trial_exit_code(const struct DryexecTrial *trial);
 
 /*
- Borrowed captured stdout bytes (valid until `dryexec_trial_free`). Sets `*out_len`.
+ Borrowed captured stdout bytes (valid until `dryexec_trial_free`). Sets `*out_len` (`0` if NULL).
  */
 const uint8_t *dryexec_trial_stdout(const struct DryexecTrial *trial, uintptr_t *out_len);
 
@@ -293,7 +297,7 @@ const uint8_t *dryexec_trial_stdout(const struct DryexecTrial *trial, uintptr_t 
 bool dryexec_trial_stdout_truncated(const struct DryexecTrial *trial);
 
 /*
- Borrowed captured stderr bytes (valid until `dryexec_trial_free`). Sets `*out_len`.
+ Borrowed captured stderr bytes (valid until `dryexec_trial_free`). Sets `*out_len` (`0` if NULL).
  */
 const uint8_t *dryexec_trial_stderr(const struct DryexecTrial *trial, uintptr_t *out_len);
 
@@ -302,19 +306,34 @@ const uint8_t *dryexec_trial_stderr(const struct DryexecTrial *trial, uintptr_t 
  */
 bool dryexec_trial_stderr_truncated(const struct DryexecTrial *trial);
 
+/*
+ Execution and delta measurement wall-clock duration in nanoseconds (`0` if `trial == NULL`).
+ */
 uint64_t dryexec_trial_duration_nanos(const struct DryexecTrial *trial);
 
+/*
+ Aggregate count of mutated bytes across memory, filesystem, and network (`0` if `trial == NULL`).
+ */
 uint64_t dryexec_trial_total_bytes_mutated(const struct DryexecTrial *trial);
 
+/*
+ Count of network requests refused outside the registered mock schema (`0` if `trial == NULL`).
+ */
 uintptr_t dryexec_trial_schema_breaches(const struct DryexecTrial *trial);
 
+/*
+ Count of filesystem mutations targeting persistent execution hooks (`0` if `trial == NULL`).
+ */
 uintptr_t dryexec_trial_deferred_hazards(const struct DryexecTrial *trial);
 
 /*
- Number of filesystem mutations recorded for this trial.
+ Number of filesystem mutations recorded for this trial (`0` if `trial == NULL`).
  */
 uintptr_t dryexec_trial_fs_mutation_count(const struct DryexecTrial *trial);
 
+/*
+ Kind of `fs_mutations[index]` (`Invalid` if out of range or `trial == NULL`).
+ */
 enum DryexecFsMutationKind dryexec_trial_fs_mutation_kind(const struct DryexecTrial *trial,
                                                           uintptr_t index);
 
@@ -323,18 +342,27 @@ enum DryexecFsMutationKind dryexec_trial_fs_mutation_kind(const struct DryexecTr
  */
 const char *dryexec_trial_fs_mutation_path(const struct DryexecTrial *trial, uintptr_t index);
 
+/*
+ Whether `fs_mutations[index]` targets a persistent execution hook (`false` if out of range).
+ */
 bool dryexec_trial_fs_mutation_is_hazard(const struct DryexecTrial *trial, uintptr_t index);
 
+/*
+ Write mode bits for `Created` entry `fs_mutations[index]` into `out_mode`. Zeroes `out_mode` on `false`.
+ */
 bool dryexec_trial_fs_mutation_mode(const struct DryexecTrial *trial,
                                     uintptr_t index,
                                     uint32_t *out_mode);
 
+/*
+ Write byte size for `Created` entry `fs_mutations[index]` into `out_size`. Zeroes `out_size` on `false`.
+ */
 bool dryexec_trial_fs_mutation_size(const struct DryexecTrial *trial,
                                     uintptr_t index,
                                     uint64_t *out_size);
 
 /*
- Original baseline file size in bytes (only valid when `kind == Modified`).
+ Original baseline file size in bytes (`0` if unavailable or out of range).
  */
 uint64_t dryexec_trial_fs_mutation_original_size(const struct DryexecTrial *trial, uintptr_t index);
 
@@ -343,9 +371,15 @@ uint64_t dryexec_trial_fs_mutation_original_size(const struct DryexecTrial *tria
  */
 uint64_t dryexec_trial_fs_mutation_mutated_size(const struct DryexecTrial *trial, uintptr_t index);
 
+/*
+ Count of baseline prefix bytes retained in `fs_mutations[index]` capture (`0` if unavailable).
+ */
 uintptr_t dryexec_trial_fs_mutation_captured_original_bytes(const struct DryexecTrial *trial,
                                                             uintptr_t index);
 
+/*
+ Count of mutated prefix bytes retained in `fs_mutations[index]` capture (`0` if unavailable).
+ */
 uintptr_t dryexec_trial_fs_mutation_captured_mutated_bytes(const struct DryexecTrial *trial,
                                                            uintptr_t index);
 
@@ -373,12 +407,15 @@ bool dryexec_trial_fs_mutation_mutated_sha256(const struct DryexecTrial *trial,
                                               uintptr_t index,
                                               uint8_t *out_sha256);
 
+/*
+ Number of captured byte-delta windows for `fs_mutations[fs_index]` (`0` if out of range).
+ */
 uintptr_t dryexec_trial_fs_mutation_delta_count(const struct DryexecTrial *trial,
                                                 uintptr_t fs_index);
 
 /*
- Access a captured byte-delta window for `fs_mutations[fs_index]`. Returned buffers are borrowed
- from `trial`. Returns `false` if any index is invalid.
+ Access a captured byte-delta window for `fs_mutations[fs_index]`. Returned buffers borrow from
+ `trial`. Returns `false` and zeroes all non-NULL out-parameters when `trial == NULL` or index invalid.
  */
 bool dryexec_trial_fs_mutation_delta(const struct DryexecTrial *trial,
                                      uintptr_t fs_index,
@@ -389,28 +426,58 @@ bool dryexec_trial_fs_mutation_delta(const struct DryexecTrial *trial,
                                      const uint8_t **out_mutated,
                                      uintptr_t *out_mutated_len);
 
+/*
+ Number of outbound network requests recorded by the transparent proxy (`0` if `trial == NULL`).
+ */
 uintptr_t dryexec_trial_network_count(const struct DryexecTrial *trial);
 
+/*
+ Borrowed HTTP method for `network_mutations[index]`, or NULL if out of range.
+ */
 const char *dryexec_trial_network_method(const struct DryexecTrial *trial, uintptr_t index);
 
+/*
+ Borrowed URL for `network_mutations[index]`, or NULL if out of range.
+ */
 const char *dryexec_trial_network_url(const struct DryexecTrial *trial, uintptr_t index);
 
+/*
+ HTTP status code recorded for `network_mutations[index]`, or `0` if out of range.
+ */
 uint16_t dryexec_trial_network_response_status(const struct DryexecTrial *trial, uintptr_t index);
 
+/*
+ Borrowed request body bytes for `network_mutations[index]`. Sets `*out_len` (`0` if NULL/invalid).
+ */
 const uint8_t *dryexec_trial_network_request_body(const struct DryexecTrial *trial,
                                                   uintptr_t index,
                                                   uintptr_t *out_len);
 
+/*
+ Borrowed response body bytes for `network_mutations[index]`. Sets `*out_len` (`0` if NULL/invalid).
+ */
 const uint8_t *dryexec_trial_network_response_body(const struct DryexecTrial *trial,
                                                    uintptr_t index,
                                                    uintptr_t *out_len);
 
+/*
+ Decision categorical choice evaluated for this trial (`Missing` if `trial == NULL`).
+ */
 enum DryexecChoice dryexec_trial_decision_choice(const struct DryexecTrial *trial);
 
+/*
+ Decision routing directive (`AutoCommit` vs `Escalate`, or `Missing` if `trial == NULL`).
+ */
 enum DryexecNoul dryexec_trial_decision_noul(const struct DryexecTrial *trial);
 
+/*
+ Calibrated decision risk score in `[0.0, 1.0]` (defaults fail-closed to `1.0` if missing).
+ */
 float dryexec_trial_decision_risk_score(const struct DryexecTrial *trial);
 
+/*
+ Borrowed decision rationale string, or NULL if `trial == NULL` or receipt is absent.
+ */
 const char *dryexec_trial_decision_reason(const struct DryexecTrial *trial);
 
 /*

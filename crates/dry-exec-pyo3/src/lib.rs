@@ -12,22 +12,13 @@ use pyo3::exceptions::PyException;
 use pyo3::prelude::*;
 use pyo3::types::{PyBytes, PyDict, PyList};
 use std::collections::HashMap;
-#[cfg(target_os = "linux")]
-use std::fs::{File, OpenOptions};
 use std::io::{Read, Write};
-#[cfg(target_os = "linux")]
-use std::io::{Seek, SeekFrom};
-use std::net::TcpStream;
-#[cfg(target_os = "linux")]
-use std::os::unix::fs::OpenOptionsExt;
 #[cfg(target_os = "linux")]
 use std::os::unix::io::{AsRawFd, FromRawFd};
 use std::path::PathBuf;
 #[cfg(target_os = "linux")]
 use std::process::Command;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::{SystemTime, UNIX_EPOCH};
 
 fn map_trial_error(py: Python<'_>, err: dry_exec_core::trial::TrialError) -> PyResult<PyErr> {
     use dry_exec_core::trial::TrialError;
@@ -172,9 +163,15 @@ fn run_native_trial(
     rootless: bool,
 ) -> PyResult<(Py<PyAny>, PyNativeTrial)> {
     validate_action_json(py, &action_json, allowed_targets.as_deref())?;
-    let argv = command.ok_or_else(|| {
+    let argv = command.filter(|vec| !vec.is_empty()).ok_or_else(|| {
         SchemaViolationError::new_err("run_native_trial requires a non-empty command vector")
     })?;
+    #[cfg(target_os = "macos")]
+    if rootless {
+        return Err(IsolationSetupError::new_err(
+            "Rootless user-namespace isolation is supported only on Linux; unset rootless on macOS",
+        ));
+    }
     let (extra_read_paths, extra_exec_paths) =
         detect_python_runtime_paths(py, Some(argv.as_slice()))?;
 
@@ -282,87 +279,42 @@ fn build_network_schema(endpoints: Vec<PyMockEndpoint>) -> dry_exec_core::delta:
     schema
 }
 
-static CAPTURE_COUNTER: AtomicU64 = AtomicU64::new(0);
-
-/// RAII capture file preventing symlink attacks (O_CREAT | O_EXCL with 0o600) and disk leakage on panic/error.
 #[cfg(target_os = "linux")]
-struct TempCaptureFile {
-    path: PathBuf,
-    file: Option<File>,
-}
-
-#[cfg(target_os = "linux")]
-impl TempCaptureFile {
-    fn new(label: &str) -> Result<Self, String> {
-        let pid = std::process::id();
-        let seq = CAPTURE_COUNTER.fetch_add(1, Ordering::Relaxed);
-        let nonce = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .map_err(|e| format!("capture clock error: {e}"))?
-            .as_nanos();
-        let path = std::env::temp_dir().join(format!("dry_exec_{label}_{pid}_{seq}_{nonce}"));
-        let mut opts = OpenOptions::new();
-        opts.create_new(true).read(true).write(true).mode(0o600);
-        let file = opts
-            .open(&path)
-            .map_err(|e| format!("capture file error: {e}"))?;
-        Ok(Self {
-            path,
-            file: Some(file),
-        })
-    }
-
-    fn as_raw_fd(&self) -> std::os::unix::io::RawFd {
-        self.file.as_ref().map(|f| f.as_raw_fd()).unwrap_or(-1)
-    }
-
-    fn read_and_unlink(&mut self) -> Result<Vec<u8>, String> {
-        let mut bytes = Vec::new();
-        if let Some(mut file) = self.file.take() {
-            file.seek(SeekFrom::Start(0))
-                .map_err(|e| format!("capture seek error: {e}"))?;
-            file.read_to_end(&mut bytes)
-                .map_err(|e| format!("capture read error: {e}"))?;
-        }
-        let _ = std::fs::remove_file(&self.path);
-        Ok(bytes)
-    }
+fn new_temp_capture_file(label: &str) -> Result<tempfile::NamedTempFile, BoundaryFailure> {
+    tempfile::Builder::new()
+        .prefix(&format!("dry_exec_{label}_"))
+        .tempfile()
+        .map_err(|e| BoundaryFailure::IsolationSetup(format!("capture file error: {e}")))
 }
 
 #[cfg(target_os = "linux")]
-impl Drop for TempCaptureFile {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_file(&self.path);
-    }
+fn read_capture_file(file: &mut tempfile::NamedTempFile) -> Result<Vec<u8>, BoundaryFailure> {
+    use std::io::{Seek, SeekFrom};
+    let mut bytes = Vec::new();
+    file.as_file()
+        .seek(SeekFrom::Start(0))
+        .map_err(|e| BoundaryFailure::DeltaComputation(format!("capture seek error: {e}")))?;
+    file.as_file()
+        .read_to_end(&mut bytes)
+        .map_err(|e| BoundaryFailure::DeltaComputation(format!("capture read error: {e}")))?;
+    Ok(bytes)
 }
 
-/// RAII directory used for pre-execution baseline clones.
-struct TempDirectory {
-    path: PathBuf,
+fn new_temp_directory(label: &str) -> Result<tempfile::TempDir, BoundaryFailure> {
+    tempfile::Builder::new()
+        .prefix(&format!("dry_exec_{label}_"))
+        .tempdir()
+        .map_err(|e| BoundaryFailure::IsolationSetup(format!("snapshot tempdir error: {e}")))
 }
 
-impl TempDirectory {
-    fn new(label: &str) -> Result<Self, String> {
-        let pid = std::process::id();
-        let seq = CAPTURE_COUNTER.fetch_add(1, Ordering::Relaxed);
-        let nonce = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .map_err(|e| format!("snapshot clock error: {e}"))?
-            .as_nanos();
-        Ok(Self {
-            path: std::env::temp_dir().join(format!("dry_exec_{label}_{pid}_{seq}_{nonce}")),
-        })
-    }
-
-    fn path(&self) -> &std::path::Path {
-        &self.path
-    }
-}
-
-impl Drop for TempDirectory {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_dir_all(&self.path);
-    }
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum BoundaryFailure {
+    SyscallViolation {
+        syscall_nr: u32,
+        instruction_pointer: u64,
+    },
+    DeltaComputation(String),
+    IsolationSetup(String),
 }
 
 create_exception!(_dry_exec_ffi, IsolationSetupError, PyException);
@@ -370,31 +322,30 @@ create_exception!(_dry_exec_ffi, SyscallBoundaryError, PyException);
 create_exception!(_dry_exec_ffi, StateDeltaComputationError, PyException);
 create_exception!(_dry_exec_ffi, SchemaViolationError, PyException);
 
-/// Validate the action on the native side of the FFI boundary.
-///
-/// Python validates before crossing, but direct FFI callers bypass that gate. Re-checking the
-/// required shape and the authorized target set here keeps the boundary fail-closed for every
-/// entry point.
-fn validate_action_json(
-    py: Python<'_>,
+enum ActionValidationError {
+    InvalidFormat(String),
+    UnauthorizedTarget { target: String },
+}
+
+fn validate_action_json_raw(
     action_json: &str,
     allowed_targets: Option<&[String]>,
-) -> PyResult<()> {
+) -> Result<(), ActionValidationError> {
     let value: serde_json::Value = serde_json::from_str(action_json).map_err(|error| {
-        SchemaViolationError::new_err(format!("Action payload is not valid JSON: {error}"))
+        ActionValidationError::InvalidFormat(format!("Action payload is not valid JSON: {error}"))
     })?;
-    let object = value
-        .as_object()
-        .ok_or_else(|| SchemaViolationError::new_err("Action payload must be a JSON object"))?;
+    let object = value.as_object().ok_or_else(|| {
+        ActionValidationError::InvalidFormat("Action payload must be a JSON object".into())
+    })?;
 
-    let required_string = |field: &str| -> PyResult<String> {
+    let required_string = |field: &str| -> Result<String, ActionValidationError> {
         object
             .get(field)
             .and_then(|value| value.as_str())
             .filter(|value| !value.is_empty())
             .map(str::to_owned)
             .ok_or_else(|| {
-                SchemaViolationError::new_err(format!(
+                ActionValidationError::InvalidFormat(format!(
                     "Action is missing required string field '{field}'"
                 ))
             })
@@ -408,8 +359,8 @@ fn validate_action_json(
         .map(|value| value.is_object())
         .unwrap_or(false)
     {
-        return Err(SchemaViolationError::new_err(
-            "Action field 'payload' must be a JSON object",
+        return Err(ActionValidationError::InvalidFormat(
+            "Action field 'payload' must be a JSON object".into(),
         ));
     }
 
@@ -418,21 +369,38 @@ fn validate_action_json(
             .iter()
             .any(|candidate| candidate == "*" || candidate == &target_resource)
     {
-        let error = SchemaViolationError::new_err(format!(
-            "Action targeting resource '{target_resource}' violates the native schema boundary"
-        ));
-        let value = error.value(py);
-        value.setattr("invalid_target", target_resource)?;
-        value.setattr("violation_type", "unauthorized_mutation_target")?;
-        return Err(error);
+        return Err(ActionValidationError::UnauthorizedTarget {
+            target: target_resource,
+        });
     }
 
     Ok(())
 }
 
+/// Validate the action on the native side of the FFI boundary.
+///
+/// Re-checks shape and allowed targets so direct FFI callers cannot bypass Python validation.
+fn validate_action_json(
+    py: Python<'_>,
+    action_json: &str,
+    allowed_targets: Option<&[String]>,
+) -> PyResult<()> {
+    match validate_action_json_raw(action_json, allowed_targets) {
+        Ok(()) => Ok(()),
+        Err(ActionValidationError::InvalidFormat(msg)) => Err(SchemaViolationError::new_err(msg)),
+        Err(ActionValidationError::UnauthorizedTarget { target }) => {
+            let error = SchemaViolationError::new_err(format!(
+                "Action targeting resource '{target}' violates the native schema boundary"
+            ));
+            let value = error.value(py);
+            value.setattr("invalid_target", target)?;
+            value.setattr("violation_type", "unauthorized_mutation_target")?;
+            Err(error)
+        }
+    }
+}
+
 #[pyfunction]
-// The FFI boundary stays positional: each argument is a distinct facet of the ephemeral
-// execution request, and bundling them would complicate every Python caller for no gain.
 #[allow(clippy::too_many_arguments)]
 #[pyo3(signature = (action_json, memory_size, tmpfs_path, trigger_blocked_syscall, mock_endpoints=None, request_to_trigger=None, decision_thresholds=None, command=None, allowed_targets=None, workspace_root=None, rootless=false))]
 fn execute_isolated_action(
@@ -457,11 +425,16 @@ fn execute_isolated_action(
 
     validate_action_json(py, &action_json, allowed_targets.as_deref())?;
     #[cfg(target_os = "macos")]
-    let _ = (memory_size, rootless);
+    {
+        let _ = memory_size;
+        if rootless {
+            return Err(IsolationSetupError::new_err(
+                "Rootless user-namespace isolation is supported only on Linux; unset rootless on macOS",
+            ));
+        }
+    }
 
-    // A virtualenv or hosted Python can live outside the system executable directories. Only
-    // grant its runtime reads when the command selects this exact interpreter; host application
-    // source and unrelated home directories remain outside the read allowance.
+    // Only grant virtualenv/interpreter read paths when the command selects the active interpreter.
     #[cfg(target_os = "macos")]
     let python_runtime = {
         let (roots, execs) = detect_python_runtime_paths(py, command.as_deref())?;
@@ -473,79 +446,70 @@ fn execute_isolated_action(
     };
 
     #[cfg(target_os = "linux")]
-    let result = py.detach(|| {
+    let result: Result<dry_exec_core::delta::StateDelta, BoundaryFailure> = py.detach(|| {
         use dry_exec_core::error::BoundaryExitStatus;
         use dry_exec_core::isolation::{
-            execute_isolated_process_with_inspection, landlock_supported, MountConfig,
-            NamespaceFlags, ProcessBoundaryConfig, SeccompFilter, SyscallAction,
+            MountConfig, NamespaceFlags, ProcessBoundaryConfig, SeccompFilter, SyscallAction,
+            execute_isolated_process_with_inspection, landlock_supported,
         };
 
         if !landlock_supported() {
-            return Err(
+            return Err(BoundaryFailure::IsolationSetup(
                 "Linux filesystem isolation requires Landlock ABI 3 or newer".to_string(),
-            );
+            ));
         }
 
-        let mut stdout_capture = TempCaptureFile::new("stdout")?;
-        let mut stderr_capture = TempCaptureFile::new("stderr")?;
-        let mut status_capture = TempCaptureFile::new("status")?;
-        let stdout_fd = stdout_capture.as_raw_fd();
-        let stderr_fd = stderr_capture.as_raw_fd();
-        let status_fd = status_capture.as_raw_fd();
+        let mut stdout_capture = new_temp_capture_file("stdout")?;
+        let mut stderr_capture = new_temp_capture_file("stderr")?;
+        let mut status_capture = new_temp_capture_file("status")?;
+        let stdout_fd = stdout_capture.as_file().as_raw_fd();
+        let stderr_fd = stderr_capture.as_file().as_raw_fd();
+        let status_fd = status_capture.as_file().as_raw_fd();
         let command_for_child = command.clone();
 
-        let mem_region = if memory_size > 0 {
+        let region = if memory_size > 0 {
             Some(
                 AnonymousMemoryRegion::allocate(memory_size)
-                    .map_err(|e| format!("Memory allocation error: {e}")),
+                    .map_err(|e| BoundaryFailure::IsolationSetup(format!("Memory allocation error: {e}")))?,
             )
         } else {
             None
         };
 
-        let region = match mem_region {
-            Some(Ok(r)) => Some(r),
-            Some(Err(e)) => return Err(e),
-            None => None,
-        };
-
         let mut coordinator = DeltaCoordinator::new();
         let workspace_path = workspace_root.as_ref().map(PathBuf::from);
 
-        // A workspace trial runs against a writable clone of the caller's tree. Snapshot a
-        // separate clone so the delta engine retains the exact pre-execution bytes while the
-        // child mutates the working clone. Without a workspace the boundary mounts a fresh
-        // tmpfs, whose baseline is empty regardless of what the host mountpoint contains.
-        let mut baseline_guard: Option<TempDirectory> = None;
+        let mut baseline_guard: Option<tempfile::TempDir> = None;
         match workspace_path.as_ref() {
             Some(workspace) => {
-                let baseline = TempDirectory::new("baseline")?;
-                dry_exec_core::delta::clone_directory(workspace, baseline.path())
-                    .map_err(|e| format!("Filesystem baseline clone error: {e}"))?;
+                let baseline = new_temp_directory("baseline")?;
+                dry_exec_core::delta::clone_directory(workspace, baseline.path()).map_err(|e| {
+                    BoundaryFailure::IsolationSetup(format!("Filesystem baseline clone error: {e}"))
+                })?;
                 coordinator
                     .snapshot_baseline(Some(baseline.path()))
-                    .map_err(|e| format!("Filesystem baseline snapshot error: {e}"))?;
+                    .map_err(|e| {
+                        BoundaryFailure::DeltaComputation(format!(
+                            "Filesystem baseline snapshot error: {e}"
+                        ))
+                    })?;
                 baseline_guard = Some(baseline);
             }
             None => coordinator.snapshot_empty(std::path::Path::new(&tmpfs_path)),
         }
 
-        // Reserve the loopback port for the schema-driven mock listener. The isolated execution
-        // layer binds it inside its own network namespace and the control plane serves it, which
-        // is the only way requests originating in that namespace can reach the transparent proxy.
         let network_boundary = match mock_endpoints {
             Some(endpoints) => {
                 let schema = build_network_schema(endpoints);
-                let port = TransparentProxy::reserve_loopback_port()
-                    .map_err(|e| format!("Network proxy initialization error: {e}"))?;
+                let port = TransparentProxy::reserve_loopback_port().map_err(|e| {
+                    BoundaryFailure::IsolationSetup(format!("Network proxy initialization error: {e}"))
+                })?;
                 Some(NetworkBoundary { port, schema })
             }
             None => None,
         };
         let proxy_port = network_boundary.as_ref().map(|boundary| boundary.port);
 
-        // Arbitrary commands need their runtime syscall surface. Keep the filter attached, while
-        // retaining strict TRAP behavior for explicit boundary-probe tests.
         let mut filter = if command_for_child.is_some() {
             let command_filter = SeccompFilter::new(SyscallAction::Allow);
             if trigger_blocked_syscall {
@@ -557,9 +521,6 @@ fn execute_isolated_action(
             SeccompFilter::new(SyscallAction::Trap).with_baseline_whitelist()
         };
         if request_to_trigger.is_some() {
-            // Outbound request surface for a userspace HTTP client: socket setup, connection,
-            // and request/response IO. `fcntl` is included because the standard library's socket
-            // types manipulate descriptor flags, and the request cannot complete without it.
             filter = filter
                 .allow(libc::SYS_socket)
                 .allow(libc::SYS_connect)
@@ -593,9 +554,8 @@ fn execute_isolated_action(
         };
 
         let raw_ptr = region.as_ref().map(|r| r.as_ptr() as usize).unwrap_or(0);
+        let region_len = region.as_ref().map(|r| r.len()).unwrap_or(0);
 
-        // Inspect the live isolated execution layer: soft-dirty pagemap bits are read while the
-        // Copy-on-Write address space is still retained, against the control plane's baseline.
         let boundary_result = execute_isolated_process_with_inspection(
             &config,
             move || {
@@ -627,10 +587,12 @@ fn execute_isolated_action(
                                 127,
                             ),
                         };
+                        // SAFETY: `stdout_fd`, `stderr_fd`, `status_fd` refer to open capture fds
+                        // owned by the parent; `ManuallyDrop` avoids closing the descriptors early.
                         unsafe {
-                            let mut out = std::mem::ManuallyDrop::new(File::from_raw_fd(stdout_fd));
-                            let mut err = std::mem::ManuallyDrop::new(File::from_raw_fd(stderr_fd));
-                            let mut status_file = std::mem::ManuallyDrop::new(File::from_raw_fd(status_fd));
+                            let mut out = std::mem::ManuallyDrop::new(std::fs::File::from_raw_fd(stdout_fd));
+                            let mut err = std::mem::ManuallyDrop::new(std::fs::File::from_raw_fd(stderr_fd));
+                            let mut status_file = std::mem::ManuallyDrop::new(std::fs::File::from_raw_fd(status_fd));
                             let _ = out.write_all(&stdout);
                             let _ = err.write_all(&stderr);
                             let _ = write!(&mut *status_file, "{exit_code}");
@@ -639,13 +601,14 @@ fn execute_isolated_action(
                         }
                     }
                 } else if trigger_blocked_syscall {
+                    // SAFETY: Test trigger intentionally exercises `seccomp` trap on `SYS_socket`.
                     unsafe {
                         let _ =
                             libc::syscall(libc::SYS_socket, libc::AF_INET, libc::SOCK_STREAM, 0);
                     }
                 } else if let Some((method, path, body)) = request_to_trigger
                     && let Some(port) = proxy_port
-                    && let Ok(mut stream) = TcpStream::connect(format!("127.0.0.1:{port}"))
+                    && let Ok(mut stream) = std::net::TcpStream::connect(format!("127.0.0.1:{port}"))
                 {
                     let req = format!(
                         "{method} {path} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nContent-Length: {}\r\n\r\n{body}",
@@ -655,16 +618,17 @@ fn execute_isolated_action(
                     let mut resp = Vec::new();
                     let _ = stream.read_to_end(&mut resp);
                 } else if raw_ptr > 0 {
-                    let target = raw_ptr as *mut u8;
                     let payload = [0xDE, 0xAD, 0xBE, 0xEF];
-                    unsafe {
-                        std::ptr::copy_nonoverlapping(payload.as_ptr(), target, payload.len());
+                    if region_len >= payload.len() {
+                        let target = raw_ptr as *mut u8;
+                        // SAFETY: `target` points to `region_len >= 4` CoW-mapped bytes inherited by fork.
+                        unsafe {
+                            std::ptr::copy_nonoverlapping(payload.as_ptr(), target, payload.len());
+                        }
                     }
                 }
             },
             |context| {
-                // Adopt the proxy serving the isolated namespace so intercepted network mutations
-                // are aggregated into the state delta alongside memory and filesystem mutations.
                 if let Some(proxy) = context.network {
                     coordinator.set_network_proxy(proxy);
                 }
@@ -676,37 +640,46 @@ fn execute_isolated_action(
             },
         );
 
-        let (status, inspected) = match boundary_result {
-            Ok(s) => s,
-            Err(e) => return Err(format!("Execution boundary error: {e}")),
-        };
+        let (status, inspected) = boundary_result
+            .map_err(|e| BoundaryFailure::IsolationSetup(format!("Execution boundary error: {e}")))?;
         drop(baseline_guard);
 
         match status {
             BoundaryExitStatus::SyscallViolation {
                 syscall_nr,
                 instruction_pointer,
-            } => Err(format!(
-                "SYSCALL_VIOLATION:{syscall_nr}:{instruction_pointer}"
-            )),
-            BoundaryExitStatus::Signaled(sig) => {
-                Err(format!("Process terminated by signal: {sig}"))
+            } => Err(BoundaryFailure::SyscallViolation {
+                syscall_nr,
+                instruction_pointer,
+            }),
+            BoundaryExitStatus::Signaled(sig) => Err(BoundaryFailure::IsolationSetup(format!(
+                "Process terminated by signal: {sig}"
+            ))),
+            BoundaryExitStatus::TimedOut { timeout_ms } => {
+                Err(BoundaryFailure::IsolationSetup(format!(
+                    "Execution timed out after {timeout_ms}ms and process tree was terminated"
+                )))
             }
-            BoundaryExitStatus::TimedOut { timeout_ms } => Err(format!(
-                "Execution timed out after {timeout_ms}ms and process tree was terminated"
-            )),
             BoundaryExitStatus::Exited(code) => {
                 if code != 0 {
-                    return Err(format!("Process exited with status code {code}"));
+                    return Err(BoundaryFailure::IsolationSetup(format!(
+                        "Process exited with status code {code}"
+                    )));
                 }
 
                 let mut delta = inspected
-                    .ok_or_else(|| "Boundary inspection did not execute".to_string())?
-                    .map_err(|e| format!("Delta computation error: {e}"))?;
+                    .ok_or_else(|| {
+                        BoundaryFailure::DeltaComputation(
+                            "Boundary inspection did not execute".to_string(),
+                        )
+                    })?
+                    .map_err(|e| {
+                        BoundaryFailure::DeltaComputation(format!("Delta computation error: {e}"))
+                    })?;
 
-                let stdout_bytes = stdout_capture.read_and_unlink()?;
-                let stderr_bytes = stderr_capture.read_and_unlink()?;
-                let status_bytes = status_capture.read_and_unlink()?;
+                let stdout_bytes = read_capture_file(&mut stdout_capture)?;
+                let stderr_bytes = read_capture_file(&mut stderr_capture)?;
+                let status_bytes = read_capture_file(&mut status_capture)?;
 
                 if command.as_ref().is_some_and(|argv| !argv.is_empty()) {
                     delta.stdout = stdout_bytes;
@@ -723,16 +696,16 @@ fn execute_isolated_action(
     });
 
     #[cfg(target_os = "macos")]
-    let result = py.detach(|| {
+    let result: Result<dry_exec_core::delta::StateDelta, BoundaryFailure> = py.detach(|| {
         use dry_exec_core::isolation::{
-            execute_macos_command, execute_macos_isolated_process, validate_macos_writable_root,
-            SeatbeltConfig,
+            SeatbeltConfig, execute_macos_command, execute_macos_isolated_process,
+            validate_macos_writable_root,
         };
 
         let mut coordinator = DeltaCoordinator::new();
         let scratch_dir = if let Some(root) = workspace_root.as_ref() {
             validate_macos_writable_root(std::path::Path::new(root), false)
-                .map_err(|e| e.to_string())?
+                .map_err(|e| BoundaryFailure::IsolationSetup(e.to_string()))?
         } else {
             let raw_tmp = if tmpfs_path.is_empty() {
                 "/private/tmp/dex_ephemeral"
@@ -740,26 +713,30 @@ fn execute_isolated_action(
                 &tmpfs_path
             };
             validate_macos_writable_root(std::path::Path::new(raw_tmp), true)
-                .map_err(|e| e.to_string())?
+                .map_err(|e| BoundaryFailure::IsolationSetup(e.to_string()))?
         };
 
-        std::fs::create_dir_all(&scratch_dir)
-            .map_err(|e| format!("Failed to prepare macOS sandbox root {scratch_dir:?}: {e}"))?;
-        let scratch_dir = std::fs::canonicalize(&scratch_dir).unwrap_or(scratch_dir);
+        std::fs::create_dir_all(&scratch_dir).map_err(|e| {
+            BoundaryFailure::IsolationSetup(format!(
+                "Failed to prepare macOS sandbox root {scratch_dir:?}: {e}"
+            ))
+        })?;
+        let scratch_dir = std::fs::canonicalize(&scratch_dir).map_err(|e| {
+            BoundaryFailure::IsolationSetup(format!(
+                "Failed to canonicalize macOS sandbox root {scratch_dir:?}: {e}"
+            ))
+        })?;
 
-        // Snapshot the scratch root before execution so later deltas report modifications and
-        // deletions, not just files that happen to remain at the end of the trial.
-        let baseline_dir = TempDirectory::new("baseline")?;
-        dry_exec_core::delta::clone_directory(&scratch_dir, baseline_dir.path())
-            .map_err(|e| format!("Filesystem baseline snapshot error: {e}"))?;
+        let baseline_dir = new_temp_directory("baseline")?;
+        dry_exec_core::delta::clone_directory(&scratch_dir, baseline_dir.path()).map_err(|e| {
+            BoundaryFailure::IsolationSetup(format!("Filesystem baseline snapshot error: {e}"))
+        })?;
 
         let proxy_port = if let Some(endpoints) = mock_endpoints {
             let schema = build_network_schema(endpoints);
-            Some(
-                coordinator
-                    .start_network_proxy(schema)
-                    .map_err(|e| format!("Network proxy initialization error: {e}"))?,
-            )
+            Some(coordinator.start_network_proxy(schema).map_err(|e| {
+                BoundaryFailure::IsolationSetup(format!("Network proxy initialization error: {e}"))
+            })?)
         } else {
             None
         };
@@ -768,7 +745,7 @@ fn execute_isolated_action(
         if !tmpfs_path.is_empty() {
             let ephemeral_root =
                 validate_macos_writable_root(std::path::Path::new(&tmpfs_path), true)
-                    .map_err(|e| e.to_string())?;
+                    .map_err(|e| BoundaryFailure::IsolationSetup(e.to_string()))?;
             if ephemeral_root != scratch_dir {
                 allowed_write_paths.push(ephemeral_root);
             }
@@ -779,8 +756,12 @@ fn execute_isolated_action(
             ..SeatbeltConfig::default()
         };
         if let Some((roots, execs)) = &python_runtime {
-            seatbelt_config.allowed_read_paths.extend(roots.iter().cloned());
-            seatbelt_config.allowed_exec_paths.extend(execs.iter().cloned());
+            seatbelt_config
+                .allowed_read_paths
+                .extend(roots.iter().cloned());
+            seatbelt_config
+                .allowed_exec_paths
+                .extend(execs.iter().cloned());
         }
 
         let proxy_url = proxy_port.map(|port| format!("http://127.0.0.1:{port}"));
@@ -794,51 +775,58 @@ fn execute_isolated_action(
             .map(|(code, stdout, stderr)| (code, Some((stdout, stderr))))
         } else {
             execute_macos_isolated_process(&scratch_dir, &seatbelt_config, || {
-            if trigger_blocked_syscall {
-                // Attempt unauthorized write outside ephemeral sandbox to verify Seatbelt EPERM denial
-                let path = c"/etc/dex_blocked_write.tmp";
-                let res = unsafe {
-                    libc::open(path.as_ptr(), libc::O_CREAT | libc::O_WRONLY, 0o644)
-                };
-                if res < 0 {
-                    return 126;
+                if trigger_blocked_syscall {
+                    let path = c"/etc/dex_blocked_write.tmp";
+                    // SAFETY: Test trigger probes Seatbelt `EPERM` write denial to `/etc`.
+                    let res = unsafe {
+                        libc::open(path.as_ptr(), libc::O_CREAT | libc::O_WRONLY, 0o644)
+                    };
+                    if res < 0 {
+                        return 126;
+                    }
+                    // SAFETY: Closing descriptor just opened when probe unexpectedly succeeded.
+                    unsafe {
+                        libc::close(res);
+                    }
+                    return 0;
                 }
-                return 0;
-            }
 
-            if let Some((method, path, body)) = request_to_trigger
-                && let Some(port) = proxy_port
-                && let Ok(mut stream) = TcpStream::connect(format!("127.0.0.1:{port}"))
-            {
-                let req = format!(
-                    "{method} {path} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nContent-Length: {}\r\n\r\n{body}",
-                    body.len()
-                );
-                let _ = stream.write_all(req.as_bytes());
-                let mut resp = Vec::new();
-                let _ = stream.read_to_end(&mut resp);
-            }
-            0
+                if let Some((method, path, body)) = request_to_trigger
+                    && let Some(port) = proxy_port
+                    && let Ok(mut stream) = std::net::TcpStream::connect(format!("127.0.0.1:{port}"))
+                {
+                    let req = format!(
+                        "{method} {path} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nContent-Length: {}\r\n\r\n{body}",
+                        body.len()
+                    );
+                    let _ = stream.write_all(req.as_bytes());
+                    let mut resp = Vec::new();
+                    let _ = stream.read_to_end(&mut resp);
+                }
+                0
             })
             .map(|code| (code, None))
         };
 
-        let (status_code, macos_output) = match boundary_res {
-            Ok(result) => result,
-            Err(e) => return Err(format!("Execution boundary error: {e}")),
-        };
+        let (status_code, macos_output) = boundary_res
+            .map_err(|e| BoundaryFailure::IsolationSetup(format!("Execution boundary error: {e}")))?;
 
         if trigger_blocked_syscall && status_code == 126 {
-            return Err("SYSCALL_VIOLATION:1:0".to_string());
+            return Err(BoundaryFailure::SyscallViolation {
+                syscall_nr: 1,
+                instruction_pointer: 0,
+            });
         }
 
         if command.is_none() && status_code != 0 && status_code != 126 {
-            return Err(format!("Process exited with status code {status_code}"));
+            return Err(BoundaryFailure::IsolationSetup(format!(
+                "Process exited with status code {status_code}"
+            )));
         }
 
         let mut delta = coordinator
             .compute_macos_delta(Some(baseline_dir.path()), Some(&scratch_dir))
-            .map_err(|e| format!("Delta computation error: {e}"))?;
+            .map_err(|e| BoundaryFailure::DeltaComputation(format!("Delta computation error: {e}")))?;
 
         if command.is_some() {
             let (stdout, stderr) = macos_output.unwrap_or_default();
@@ -852,7 +840,7 @@ fn execute_isolated_action(
 
     match result {
         Ok(delta) => delta_to_pydict(py, delta, decision_thresholds),
-        Err(err_msg) => Err(map_boundary_error(py, err_msg)?),
+        Err(failure) => Err(map_boundary_error(py, failure)?),
     }
 }
 
@@ -994,23 +982,22 @@ fn delta_to_pydict(
     Ok(dict.into_any().unbind())
 }
 
-fn map_boundary_error(py: Python<'_>, err_msg: String) -> PyResult<PyErr> {
-    if err_msg.starts_with("SYSCALL_VIOLATION:") {
-        let parts: Vec<&str> = err_msg.split(':').collect();
-        let syscall_nr: u32 = parts.get(1).and_then(|s| s.parse().ok()).unwrap_or(0);
-        let ip: u64 = parts.get(2).and_then(|s| s.parse().ok()).unwrap_or(0);
-
-        let py_err = SyscallBoundaryError::new_err(format!(
-            "Boundary breach intercepted: code {syscall_nr} at instruction pointer {ip:#x}"
-        ));
-        let value = py_err.value(py);
-        value.setattr("syscall_nr", syscall_nr)?;
-        value.setattr("instruction_pointer", ip)?;
-        Ok(py_err)
-    } else if err_msg.contains("Delta computation") {
-        Ok(StateDeltaComputationError::new_err(err_msg))
-    } else {
-        Ok(IsolationSetupError::new_err(err_msg))
+fn map_boundary_error(py: Python<'_>, failure: BoundaryFailure) -> PyResult<PyErr> {
+    match failure {
+        BoundaryFailure::SyscallViolation {
+            syscall_nr,
+            instruction_pointer,
+        } => {
+            let py_err = SyscallBoundaryError::new_err(format!(
+                "Boundary breach intercepted: code {syscall_nr} at instruction pointer {instruction_pointer:#x}"
+            ));
+            let value = py_err.value(py);
+            value.setattr("syscall_nr", syscall_nr)?;
+            value.setattr("instruction_pointer", instruction_pointer)?;
+            Ok(py_err)
+        }
+        BoundaryFailure::DeltaComputation(msg) => Ok(StateDeltaComputationError::new_err(msg)),
+        BoundaryFailure::IsolationSetup(msg) => Ok(IsolationSetupError::new_err(msg)),
     }
 }
 
@@ -1059,4 +1046,58 @@ fn _dry_exec_ffi(py: Python<'_>, m: &Bound<'_, PyModule>) -> PyResult<()> {
         py.get_type::<SchemaViolationError>(),
     )?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn raw_action_validation_rejects_bad_json_and_unauthorized_target() {
+        assert!(matches!(
+            validate_action_json_raw("{not json", None),
+            Err(ActionValidationError::InvalidFormat(_))
+        ));
+        assert!(matches!(
+            validate_action_json_raw(r#"{"action_id":"a"}"#, None),
+            Err(ActionValidationError::InvalidFormat(_))
+        ));
+
+        let valid = r#"{"action_id":"a1","target_resource":"db","mutation_type":"write","payload":{"sql":"SELECT 1"}}"#;
+        assert!(validate_action_json_raw(valid, Some(&["db".to_string()])).is_ok());
+        assert!(validate_action_json_raw(valid, Some(&["*".to_string()])).is_ok());
+        assert!(matches!(
+            validate_action_json_raw(valid, Some(&["fs".to_string()])),
+            Err(ActionValidationError::UnauthorizedTarget { ref target }) if target == "db"
+        ));
+    }
+
+    #[test]
+    fn build_network_schema_preserves_routes_and_allowlists() {
+        let ep = PyMockEndpoint {
+            method: "post".to_string(),
+            path: "https://api.example.com/v1/items".to_string(),
+            status_code: 201,
+            headers: HashMap::from([("X-Mock".to_string(), "yes".to_string())]),
+            body: b"{}".to_vec(),
+            latency_ms: 10,
+            jitter_ms: 2,
+        };
+        let schema = build_network_schema(vec![ep]);
+        assert!(schema.allows_host("api.example.com"));
+        assert!(!schema.allows_host("other.example.com"));
+        assert!(
+            schema
+                .match_route("POST", "https://api.example.com/v1/items")
+                .is_some()
+        );
+    }
+
+    #[test]
+    fn temp_directory_allocates_unique_atomic_dirs() {
+        let d1 = new_temp_directory("t").expect("dir1");
+        let d2 = new_temp_directory("t").expect("dir2");
+        assert_ne!(d1.path(), d2.path());
+        assert!(d1.path().is_dir());
+    }
 }
