@@ -5,10 +5,13 @@ use crate::error::DeltaError;
 use std::collections::{HashMap, HashSet};
 use std::io::{Read, Write};
 use std::net::{TcpListener, TcpStream};
+use std::os::unix::io::AsRawFd;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+type TlsConfigCache = Arc<Mutex<HashMap<String, Arc<rustls::ServerConfig>>>>;
 
 /// Deterministic mock response defined by the environment schema.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -131,8 +134,7 @@ impl TransparentProxy {
     /// port with [`TransparentProxy::reserve_loopback_port`], have the isolated execution layer
     /// bind it, and adopt the forwarded descriptor with [`TransparentProxy::from_listener`].
     pub fn start(schema: NetworkMockSchema) -> Result<Self, DeltaError> {
-        let port = Self::reserve_loopback_port()?;
-        Self::from_listener(bind_loopback_listener(port)?, schema)
+        Self::from_listener(bind_loopback_listener(0)?, schema)
     }
 
     /// Serve deterministic mock responses on a listener bound inside the isolated network
@@ -153,6 +155,7 @@ impl TransparentProxy {
         let active_connections_clone = active_connections.clone();
         let workers: Arc<Mutex<Vec<JoinHandle<()>>>> = Arc::new(Mutex::new(Vec::new()));
         let workers_clone = workers.clone();
+        let tls_cache: TlsConfigCache = Arc::new(Mutex::new(HashMap::new()));
 
         // Poll the listener so the serving thread observes shutdown without depending on a
         // wake-up connection, which cannot reach a listener bound in another network namespace.
@@ -161,37 +164,62 @@ impl TransparentProxy {
             .map_err(DeltaError::IoError)?;
 
         let server_thread = thread::spawn(move || {
+            let mut pfd = libc::pollfd {
+                fd: listener.as_raw_fd(),
+                events: libc::POLLIN,
+                revents: 0,
+            };
             while running_clone.load(Ordering::Relaxed) {
-                match listener.accept() {
-                    Ok((mut stream, _)) => {
-                        let _ = stream.set_nonblocking(false);
-                        if active_connections_clone.fetch_add(1, Ordering::AcqRel)
-                            >= MAX_CONCURRENT_CONNECTIONS
-                        {
-                            active_connections_clone.fetch_sub(1, Ordering::AcqRel);
-                            let _ = stream.write_all(
-                                b"HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\n\r\n",
-                            );
-                            let _ = stream.flush();
-                            continue;
+                pfd.revents = 0;
+                // SAFETY: `pfd` points to an initialized `pollfd` referencing `listener`'s open fd.
+                let ready = unsafe { libc::poll(&mut pfd, 1, 50) };
+                if ready < 0 {
+                    let err = std::io::Error::last_os_error();
+                    if err.kind() == std::io::ErrorKind::Interrupted {
+                        continue;
+                    }
+                    break;
+                }
+                if ready == 0 {
+                    continue;
+                }
+                loop {
+                    match listener.accept() {
+                        Ok((mut stream, _)) => {
+                            if stream.set_nonblocking(false).is_err() {
+                                continue;
+                            }
+                            if active_connections_clone.fetch_add(1, Ordering::AcqRel)
+                                >= MAX_CONCURRENT_CONNECTIONS
+                            {
+                                active_connections_clone.fetch_sub(1, Ordering::AcqRel);
+                                let _ = stream.write_all(
+                                    b"HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\n\r\n",
+                                );
+                                let _ = stream.flush();
+                                continue;
+                            }
+                            let schema = schema.clone();
+                            let intercepted = intercepted_clone.clone();
+                            let breaches = schema_breaches_clone.clone();
+                            let active = active_connections_clone.clone();
+                            let tls_cache = tls_cache.clone();
+                            let handle = thread::spawn(move || {
+                                handle_connection(
+                                    stream,
+                                    &schema,
+                                    &intercepted,
+                                    &breaches,
+                                    &tls_cache,
+                                );
+                                active.fetch_sub(1, Ordering::AcqRel);
+                            });
+                            let mut guard = workers_clone.lock().unwrap_or_else(|e| e.into_inner());
+                            guard.retain(|worker| !worker.is_finished());
+                            guard.push(handle);
                         }
-                        let schema = schema.clone();
-                        let intercepted = intercepted_clone.clone();
-                        let breaches = schema_breaches_clone.clone();
-                        let active = active_connections_clone.clone();
-                        let handle = thread::spawn(move || {
-                            handle_connection(stream, &schema, &intercepted, &breaches);
-                            active.fetch_sub(1, Ordering::AcqRel);
-                        });
-                        let mut guard = workers_clone.lock().unwrap_or_else(|e| e.into_inner());
-                        guard.retain(|worker| !worker.is_finished());
-                        guard.push(handle);
-                    }
-                    Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock => {
-                        thread::sleep(Duration::from_millis(2));
-                    }
-                    Err(_) => {
-                        thread::sleep(Duration::from_millis(10));
+                        Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock => break,
+                        Err(_) => break,
                     }
                 }
             }
@@ -263,27 +291,42 @@ fn find_head_end(buf: &[u8]) -> Option<usize> {
     buf.windows(4).position(|window| window == b"\r\n\r\n")
 }
 
-/// Declared body length from the request head, if the header is present.
-fn declared_content_length(head: &[u8]) -> Option<usize> {
-    String::from_utf8_lossy(head).lines().find_map(|line| {
-        let (name, value) = line.split_once(':')?;
-        name.eq_ignore_ascii_case("content-length")
-            .then(|| value.trim().parse::<usize>().ok())?
-    })
+/// Declared body length from the request head; rejects invalid or duplicate `Content-Length`.
+fn declared_content_length(head: &[u8]) -> Result<Option<usize>, ()> {
+    let mut found: Option<usize> = None;
+    for line in String::from_utf8_lossy(head).lines() {
+        let Some((name, value)) = line.split_once(':') else {
+            continue;
+        };
+        if name.trim().eq_ignore_ascii_case("content-length") {
+            let parsed = value.trim().parse::<usize>().map_err(|_| ())?;
+            if let Some(prev) = found
+                && prev != parsed
+            {
+                return Err(());
+            }
+            if found.is_some() {
+                return Err(());
+            }
+            found = Some(parsed);
+        }
+    }
+    Ok(found)
 }
 
 /// Whether the buffered bytes hold a complete request head and its declared body.
 fn request_is_complete(buf: &[u8]) -> bool {
     match find_head_end(buf) {
         Some(head_end) => match declared_content_length(&buf[..head_end]) {
-            Some(len) => buf.len() - (head_end + 4) >= len,
-            None => true,
+            Ok(Some(len)) => buf.len() - (head_end + 4) >= len,
+            Ok(None) => true,
+            Err(()) => true,
         },
         None => false,
     }
 }
 
-/// Read a single intercepted request, tolerating TCP segmentation and honoring stream timeouts.
+/// Read a single intercepted request, tolerating TCP segmentation and stream timeouts.
 fn read_request_from<R: Read>(reader: &mut R) -> Option<Vec<u8>> {
     let mut buf = vec![0u8; REQUEST_BUFFER_BYTES];
     let mut filled = 0usize;
@@ -296,10 +339,15 @@ fn read_request_from<R: Read>(reader: &mut R) -> Option<Vec<u8>> {
                     break;
                 }
             }
-            Err(_) => break,
+            Err(err) if err.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(_) => return None,
         }
     }
-    (filled > 0).then(|| buf[..filled].to_vec())
+    if filled == 0 {
+        return None;
+    }
+    buf.truncate(filled);
+    Some(buf)
 }
 
 struct ParsedHttpRequest {
@@ -310,8 +358,14 @@ struct ParsedHttpRequest {
 }
 
 fn parse_http_request(raw_request: &[u8]) -> Option<ParsedHttpRequest> {
-    let request_text = String::from_utf8_lossy(raw_request);
-    let mut lines = request_text.lines();
+    let head_end = find_head_end(raw_request)?;
+    let body_offset = head_end + 4;
+    if declared_content_length(&raw_request[..head_end]).is_err() {
+        return None;
+    }
+
+    let head_text = String::from_utf8_lossy(&raw_request[..head_end]);
+    let mut lines = head_text.lines();
     let parts: Vec<&str> = lines.next()?.split_whitespace().collect();
     if parts.len() < 2 {
         return None;
@@ -320,17 +374,25 @@ fn parse_http_request(raw_request: &[u8]) -> Option<ParsedHttpRequest> {
     let target = parts[1].to_string();
 
     let mut headers = HashMap::new();
+    let mut seen_host = false;
     for line in lines {
         if line.is_empty() {
             break;
         }
-        if let Some((key, value)) = line.split_once(':') {
-            headers.insert(key.trim().to_string(), value.trim().to_string());
+        let (key, value) = line.split_once(':')?;
+        let key_trimmed = key.trim();
+        let val_trimmed = value.trim();
+        if key_trimmed.is_empty() {
+            return None;
         }
+        if key_trimmed.eq_ignore_ascii_case("host") {
+            if seen_host {
+                return None;
+            }
+            seen_host = true;
+        }
+        headers.insert(key_trimmed.to_string(), val_trimmed.to_string());
     }
-    let body_offset = find_head_end(raw_request)
-        .map(|idx| idx + 4)
-        .unwrap_or(raw_request.len());
     let body = raw_request[body_offset..].to_vec();
 
     Some(ParsedHttpRequest {
@@ -463,7 +525,11 @@ fn mock_response_bytes(
     let mut bytes = format!("HTTP/1.1 {status_code} {reason}\r\n").into_bytes();
     for (key, value) in headers {
         let clean_key = sanitize_header_component(key);
-        if clean_key.is_empty() || clean_key.contains(':') {
+        if clean_key.is_empty()
+            || clean_key.contains(':')
+            || clean_key.eq_ignore_ascii_case("content-length")
+            || clean_key.eq_ignore_ascii_case("transfer-encoding")
+        {
             continue;
         }
         let clean_val = sanitize_header_component(value);
@@ -474,12 +540,40 @@ fn mock_response_bytes(
     bytes
 }
 
+fn cached_tls_config(host: &str, cache: &TlsConfigCache) -> Option<Arc<rustls::ServerConfig>> {
+    if let Some(existing) = cache
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .get(host)
+        .cloned()
+    {
+        return Some(existing);
+    }
+
+    let certificate = rcgen::generate_simple_self_signed(vec![host.to_string()]).ok()?;
+    let cert_der = rustls::pki_types::CertificateDer::from(certificate.cert.der().to_vec());
+    let key_der = rustls::pki_types::PrivateKeyDer::Pkcs8(
+        rustls::pki_types::PrivatePkcs8KeyDer::from(certificate.signing_key.serialize_der()),
+    );
+    // Keep ring provider so minimal C-only toolchains build without cmake/nasm (rustls 0.23 deprecated it solely for PQ TLS).
+    #[allow(deprecated)]
+    let config = Arc::new(
+        rustls::ServerConfig::builder()
+            .with_no_client_auth()
+            .with_single_cert(vec![cert_der], key_der)
+            .ok()?,
+    );
+    let mut guard = cache.lock().unwrap_or_else(|e| e.into_inner());
+    Some(guard.entry(host.to_string()).or_insert(config).clone())
+}
+
 fn handle_tls_connection(
     mut stream: TcpStream,
     target: &str,
     schema: &NetworkMockSchema,
     intercepted: &Arc<Mutex<Vec<InterceptedRequest>>>,
     schema_breaches: &Arc<AtomicUsize>,
+    tls_cache: &TlsConfigCache,
 ) {
     let host = normalize_host(target);
     if !schema.allows_host(&host) {
@@ -487,38 +581,24 @@ fn handle_tls_connection(
         let _ = stream.write_all(b"HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\n\r\n");
         return;
     }
-    let certificate = match rcgen::generate_simple_self_signed(vec![host.to_string()]) {
-        Ok(certificate) => certificate,
-        Err(_) => return,
+    let Some(config) = cached_tls_config(&host, tls_cache) else {
+        return;
     };
-    let cert_der = rustls::pki_types::CertificateDer::from(certificate.cert.der().to_vec());
-    let key_der = rustls::pki_types::PrivateKeyDer::Pkcs8(
-        rustls::pki_types::PrivatePkcs8KeyDer::from(certificate.signing_key.serialize_der()),
-    );
-    // Keep ring provider so minimal C-only toolchains build without cmake/nasm (rustls 0.23 deprecated it solely for PQ TLS).
-    #[allow(deprecated)]
-    let config = match rustls::ServerConfig::builder()
-        .with_no_client_auth()
-        .with_single_cert(vec![cert_der], key_der)
-    {
-        Ok(config) => Arc::new(config),
-        Err(_) => return,
-    };
-    let connection = match rustls::ServerConnection::new(config) {
-        Ok(connection) => connection,
-        Err(_) => return,
+    let Ok(connection) = rustls::ServerConnection::new(config) else {
+        return;
     };
     let mut tls = rustls::StreamOwned::new(connection, stream);
-    let raw_request = match read_request_from(&mut tls) {
-        Some(request) => request,
-        None => return,
+    let Some(raw_request) = read_request_from(&mut tls) else {
+        return;
     };
-    let mut parsed = match parse_http_request(&raw_request) {
-        Some(parsed) => parsed,
-        None => return,
+    let Some(mut parsed) = parse_http_request(&raw_request) else {
+        let _ = tls.write_all(b"HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\n\r\n");
+        return;
     };
-    if !parsed.target.starts_with("https://") {
+    if parsed.target.starts_with('/') {
         parsed.target = format!("https://{host}{}", parsed.target);
+    } else if !parsed.target.starts_with("https://") && !parsed.target.starts_with("http://") {
+        parsed.target = format!("https://{host}/{}", parsed.target);
     }
     serve_schema_response(&mut tls, schema, intercepted, schema_breaches, parsed);
 }
@@ -529,19 +609,20 @@ fn handle_connection(
     schema: &NetworkMockSchema,
     intercepted: &Arc<Mutex<Vec<InterceptedRequest>>>,
     schema_breaches: &Arc<AtomicUsize>,
+    tls_cache: &TlsConfigCache,
 ) {
-    // Enforce 500ms timeout bound on connection operations
+    // Enforce 500ms timeout bound on connection operations.
     let timeout = Some(Duration::from_millis(500));
-    let _ = stream.set_read_timeout(timeout);
-    let _ = stream.set_write_timeout(timeout);
+    if stream.set_read_timeout(timeout).is_err() || stream.set_write_timeout(timeout).is_err() {
+        return;
+    }
 
-    let raw_request = match read_request_from(&mut stream) {
-        Some(request) => request,
-        None => return,
+    let Some(raw_request) = read_request_from(&mut stream) else {
+        return;
     };
-    let parsed = match parse_http_request(&raw_request) {
-        Some(parsed) => parsed,
-        None => return,
+    let Some(parsed) = parse_http_request(&raw_request) else {
+        let _ = stream.write_all(b"HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\n\r\n");
+        return;
     };
 
     if parsed.method == "CONNECT" {
@@ -562,8 +643,20 @@ fn handle_connection(
             let _ = stream.write_all(b"HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\n\r\n");
             return;
         }
-        let _ = stream.write_all(b"HTTP/1.1 200 Connection Established\r\n\r\n");
-        handle_tls_connection(stream, &parsed.target, schema, intercepted, schema_breaches);
+        if stream
+            .write_all(b"HTTP/1.1 200 Connection Established\r\n\r\n")
+            .is_err()
+        {
+            return;
+        }
+        handle_tls_connection(
+            stream,
+            &parsed.target,
+            schema,
+            intercepted,
+            schema_breaches,
+            tls_cache,
+        );
         return;
     }
 
@@ -584,7 +677,7 @@ fn handle_connection(
                 method: parsed.method,
                 url: parsed.target,
                 headers: parsed.headers,
-                request_body: Vec::new(),
+                request_body: parsed.body,
                 response_status: 403,
                 response_body: body.clone(),
             },
@@ -637,7 +730,7 @@ mod tests {
 
         let deadline = std::time::Instant::now() + Duration::from_millis(200);
         while proxy.active_connections() == 0 && std::time::Instant::now() < deadline {
-            thread::sleep(Duration::from_millis(1));
+            thread::yield_now();
         }
         assert_eq!(proxy.active_connections(), 1);
 
@@ -761,5 +854,51 @@ mod tests {
         assert!(!text.contains("Bad:Name"));
         assert!(text.contains("X-TestInjected: okSet-Cookie: evil=1\r\n"));
         assert!(!text.contains("\r\nSet-Cookie:"));
+    }
+
+    #[test]
+    fn proxy_rejects_ambiguous_content_length_multiple_hosts_and_truncated_requests() {
+        let mut schema = NetworkMockSchema::new();
+        schema.register_endpoint(
+            "POST",
+            "https://pay.example/v1/pay",
+            MockResponse::default(),
+        );
+        let proxy = TransparentProxy::start(schema).unwrap();
+
+        for bad_payload in [
+            &b"POST /v1/pay HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Length: 4\r\nContent-Length: 5\r\n\r\nabcde"[..],
+            &b"POST /v1/pay HTTP/1.1\r\nHost: a.example\r\nHost: b.example\r\n\r\n"[..],
+            &b"POST /v1/pay HTTP/1.1\r\nHost: 127.0.0.1"[..],
+        ] {
+            let mut stream = TcpStream::connect(("127.0.0.1", proxy.port())).unwrap();
+            stream.write_all(bad_payload).unwrap();
+            let _ = stream.shutdown(std::net::Shutdown::Write);
+            let mut resp = Vec::new();
+            stream.read_to_end(&mut resp).unwrap();
+            assert!(
+                String::from_utf8_lossy(&resp).starts_with("HTTP/1.1 400 Bad Request"),
+                "expected 400 Bad Request, got: {:?}",
+                String::from_utf8_lossy(&resp)
+            );
+        }
+
+        let mut unallowed = TcpStream::connect(("127.0.0.1", proxy.port())).unwrap();
+        unallowed
+            .write_all(b"CONNECT evil.example:443 HTTP/1.1\r\nHost: evil.example:443\r\n\r\n")
+            .unwrap();
+        let mut denied_resp = Vec::new();
+        unallowed.read_to_end(&mut denied_resp).unwrap();
+        assert!(String::from_utf8_lossy(&denied_resp).contains("403 Forbidden"));
+        assert_eq!(proxy.schema_breaches(), 1);
+    }
+
+    proptest::proptest! {
+        #[test]
+        fn parse_http_request_never_panics_on_arbitrary_bytes(
+            raw in proptest::collection::vec(proptest::prelude::any::<u8>(), 0..512)
+        ) {
+            let _ = parse_http_request(&raw);
+        }
     }
 }

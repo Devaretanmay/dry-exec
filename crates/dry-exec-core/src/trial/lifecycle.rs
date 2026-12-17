@@ -229,7 +229,7 @@ impl TrialHandle {
                 }
                 TrialState::Running | TrialState::Failed => {
                     return Err(TrialError::InvalidState(
-                        "Trial is not in pending_review state".to_string(),
+                        "Trial is not in PendingReview state".to_string(),
                     ));
                 }
             }

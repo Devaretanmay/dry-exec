@@ -129,7 +129,6 @@ impl DeltaCoordinator {
     ) -> Result<StateDelta, DeltaError> {
         let start = Instant::now();
 
-        // 1. Compute memory mutations (Linux: soft-dirty pagemap; macOS: empty graceful degradation)
         #[cfg(target_os = "linux")]
         let memory_mutations = if let Some((region, len)) = memory_region {
             let base_addr = region.as_ptr() as usize;
@@ -144,7 +143,6 @@ impl DeltaCoordinator {
             Vec::new()
         };
 
-        // 2. Compute filesystem mutations via snapshot comparison
         let fs_mutations = if let Some(ref snapshot) = self.fs_snapshot {
             if let Some(root) = current_fs_root {
                 snapshot.compute_delta_at_with_limit(root, max_capture_bytes)?
@@ -153,11 +151,13 @@ impl DeltaCoordinator {
                     .join(child_pid.to_string())
                     .join("root")
                     .join(snapshot.root.strip_prefix("/").unwrap_or(&snapshot.root));
-                if child_root.exists() {
-                    snapshot.compute_delta_at_with_limit(&child_root, max_capture_bytes)?
-                } else {
-                    snapshot.compute_delta_at_with_limit(&snapshot.root, max_capture_bytes)?
+                if !child_root.exists() {
+                    return Err(DeltaError::FsDiffError(format!(
+                        "Isolated child root {} is unavailable for post-execution inspection",
+                        child_root.display()
+                    )));
                 }
+                snapshot.compute_delta_at_with_limit(&child_root, max_capture_bytes)?
             }
         } else {
             Vec::new()
@@ -202,19 +202,12 @@ impl DeltaCoordinator {
         fs_mutations: Vec<FsMutation>,
         start: Instant,
     ) -> StateDelta {
-        let network_mutations = if let Some(ref proxy) = self.network_proxy {
-            proxy.drain_intercepted()
-        } else {
-            Vec::new()
+        let (network_mutations, schema_breaches) = match self.network_proxy {
+            Some(ref proxy) => (proxy.drain_intercepted(), proxy.schema_breaches()),
+            None => (Vec::new(), 0),
         };
 
-        let schema_breaches = self
-            .network_proxy
-            .as_ref()
-            .map(|proxy| proxy.schema_breaches())
-            .unwrap_or(0);
-
-        let mut total_bytes = 0;
+        let mut total_bytes = 0usize;
         for page in &memory_mutations {
             for delta in &page.deltas {
                 total_bytes += delta.mutated.len();
@@ -222,7 +215,9 @@ impl DeltaCoordinator {
         }
         for fs_mut in &fs_mutations {
             match fs_mut {
-                FsMutation::Created { size, .. } => total_bytes += *size as usize,
+                FsMutation::Created { size, .. } => {
+                    total_bytes += usize::try_from(*size).unwrap_or(usize::MAX);
+                }
                 FsMutation::Modified {
                     deltas, capture, ..
                 } => {

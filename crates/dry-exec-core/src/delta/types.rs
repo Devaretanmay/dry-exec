@@ -45,7 +45,7 @@ pub struct FsCaptureInfo {
     pub mutated_sha256: Option<[u8; 32]>,
 }
 
-/// Ephemeral filesystem state mutation within the isolated tmpfs mount.
+/// Ephemeral filesystem state mutation observed between baseline and isolated execution.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum FsMutation {
     /// New inode created in the execution layer.
@@ -87,12 +87,10 @@ impl FsMutation {
         let path = self.path();
         let path_str = path.to_string_lossy();
 
-        // 1. Git hooks
         if path_str.contains(".git/hooks/") || path_str.ends_with(".git/hooks") {
             return true;
         }
 
-        // 2. Shell initialization scripts and Python site hooks
         if let Some(file_name) = path.file_name().and_then(|n| n.to_str()) {
             match file_name {
                 ".bashrc" | ".bash_profile" | ".bash_login" | ".profile" | ".zshrc"
@@ -105,7 +103,6 @@ impl FsMutation {
             }
         }
 
-        // 3. Virtual environment activation hooks
         path_str.ends_with("/bin/activate")
             || path_str.ends_with("/bin/activate.sh")
             || path_str.ends_with("/bin/activate.csh")
@@ -138,7 +135,7 @@ pub struct StateDelta {
     /// Count of intercepted routes the transparent proxy refused outside the registered schema.
     /// Precomputed here so the decision layer can route a categorical refusal from a scalar.
     pub schema_breaches: usize,
-    /// Total count of mutated bytes across memory and filesystem.
+    /// Total count of mutated bytes across memory, filesystem, and intercepted network requests.
     pub total_bytes_mutated: usize,
     /// State delta computation duration in nanoseconds.
     pub duration_nanos: u64,

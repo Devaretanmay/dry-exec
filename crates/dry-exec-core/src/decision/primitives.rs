@@ -6,10 +6,10 @@ pub enum Choice {
     /// No categorical refusal and no calibrated mutation ceiling breached.
     Allowed,
 
-    /// The transparent proxy refused a route outside the registered schema.
+    /// A schema route was refused by the transparent proxy or the command exited nonzero.
     Blocked,
 
-    /// A calibrated mutation ceiling was breached.
+    /// A calibrated mutation ceiling was breached or a persistent hook path was modified.
     Violated,
 }
 
@@ -40,7 +40,7 @@ impl Score {
     /// Non-finite input saturates to [`Score::MAX`]: an unevaluable ratio is routed as
     /// maximum risk rather than as an unconstrained value.
     pub fn new(raw: f32) -> Self {
-        if raw.is_nan() {
+        if !raw.is_finite() {
             return Self(Self::MAX);
         }
         Self(raw.clamp(Self::MIN, Self::MAX))
@@ -92,4 +92,33 @@ pub struct DecisionReceipt {
 
     /// Interpolated system reason; never generated text.
     pub reason: String,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use proptest::prelude::*;
+
+    #[test]
+    fn score_clamps_finite_and_handles_non_finite() {
+        assert_eq!(Score::new(-0.5).value(), 0.0);
+        assert_eq!(Score::new(1.5).value(), 1.0);
+        assert_eq!(Score::new(f32::NAN).value(), 1.0);
+        assert_eq!(Score::new(f32::INFINITY).value(), 1.0);
+        assert_eq!(Score::new(f32::NEG_INFINITY).value(), 1.0);
+        assert_eq!(Choice::Allowed.as_str(), "allowed");
+        assert_eq!(Choice::Blocked.as_str(), "blocked");
+        assert_eq!(Choice::Violated.as_str(), "violated");
+        assert_eq!(Noul::AutoCommit.as_str(), "auto_commit");
+        assert_eq!(Noul::Escalate.as_str(), "escalate");
+    }
+
+    proptest! {
+        #[test]
+        fn score_is_always_finite_unit_interval(raw in prop::num::f32::ANY) {
+            let s = Score::new(raw).value();
+            prop_assert!(s.is_finite());
+            prop_assert!((0.0..=1.0).contains(&s));
+        }
+    }
 }

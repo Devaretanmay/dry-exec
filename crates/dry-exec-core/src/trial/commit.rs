@@ -9,10 +9,10 @@ use crate::trial::recovery::{
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs;
 use std::io::Write;
-use std::os::unix::fs::MetadataExt;
+use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 use std::os::unix::io::AsRawFd;
 use std::path::{Component, Path, PathBuf};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock, Weak};
 
 /// Deterministic stages where commit tests can inject faults without relying on OS permission hacks.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -32,15 +32,18 @@ enum PendingOp {
     Delete,
 }
 
-static WORKSPACE_LOCKS: OnceLock<Mutex<HashMap<PathBuf, Arc<Mutex<()>>>>> = OnceLock::new();
+static WORKSPACE_LOCKS: OnceLock<Mutex<HashMap<PathBuf, Weak<Mutex<()>>>>> = OnceLock::new();
 
 fn workspace_process_mutex(canonical_ws: &Path) -> Arc<Mutex<()>> {
     let map = WORKSPACE_LOCKS.get_or_init(|| Mutex::new(HashMap::new()));
     let mut guard = map.lock().unwrap_or_else(|e| e.into_inner());
-    guard
-        .entry(canonical_ws.to_path_buf())
-        .or_insert_with(|| Arc::new(Mutex::new(())))
-        .clone()
+    guard.retain(|_, weak| weak.strong_count() > 0);
+    if let Some(existing) = guard.get(canonical_ws).and_then(Weak::upgrade) {
+        return existing;
+    }
+    let created = Arc::new(Mutex::new(()));
+    guard.insert(canonical_ws.to_path_buf(), Arc::downgrade(&created));
+    created
 }
 
 struct WorkspaceFlockGuard {
@@ -58,12 +61,14 @@ impl WorkspaceFlockGuard {
             .read(true)
             .write(true)
             .truncate(false)
+            .mode(0o600)
             .open(&lock_path)
             .map_err(|e| TrialError::CommitFailed {
                 reason: format!("Failed to open workspace lock {}: {e}", lock_path.display()),
                 recovery_needed: false,
                 journal_path: None,
             })?;
+        // SAFETY: `file` owns an open regular file descriptor valid for the duration of this call.
         let ret = unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX) };
         if ret != 0 {
             return Err(TrialError::CommitFailed {
@@ -265,7 +270,7 @@ pub(crate) fn apply_workspace_commit(
         }
 
         for dir in &touched_dirs {
-            fsync_dir(dir);
+            fsync_dir(dir).map_err(|e| format!("Failed fsyncing dir {}: {e}", dir.display()))?;
         }
         journal
             .set_status(JournalStatus::Committed)
@@ -277,7 +282,14 @@ pub(crate) fn apply_workspace_commit(
 
     match result {
         Ok(()) => {
-            let _ = fs::remove_dir_all(&journal.dir);
+            fs::remove_dir_all(&journal.dir).map_err(|e| TrialError::CommitFailed {
+                reason: format!(
+                    "Commit succeeded but cleanup of committed journal {} failed: {e}",
+                    journal.dir.display()
+                ),
+                recovery_needed: true,
+                journal_path: Some(journal.dir.clone()),
+            })?;
             Ok(())
         }
         Err(reason) => {
@@ -347,7 +359,7 @@ fn detect_workspace_conflicts(
                     || prev.mode != curr.mode()
                     || prev.size != curr.size()
                     || prev.mtime_sec != curr.mtime()
-                    || prev.mtime_nsec != curr.mtime_nsec() as u32
+                    || u32::try_from(curr.mtime_nsec()).ok() != Some(prev.mtime_nsec)
                 {
                     return Err(TrialError::WorkspaceConflict(format!(
                         "Workspace file {} changed externally since trial creation (mutation {})",
@@ -459,6 +471,7 @@ fn copy_file_durable(src: &Path, dst: &Path, src_meta: &fs::Metadata) -> Result<
     writer
         .sync_all()
         .map_err(|e| format!("fsync {}: {e}", dst.display()))?;
-    let _ = fs::set_permissions(dst, src_meta.permissions());
+    fs::set_permissions(dst, src_meta.permissions())
+        .map_err(|e| format!("chmod {}: {e}", dst.display()))?;
     Ok(())
 }

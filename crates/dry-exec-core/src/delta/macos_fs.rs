@@ -13,13 +13,11 @@ unsafe extern "C" {
 }
 
 pub const CLONE_NOFOLLOW: u32 = 0x0001;
-pub const CLONE_NOOWNERCOPY: u32 = 0x0002;
-pub const CLONE_ACL: u32 = 0x0004;
 
 /// Instantly snapshots a target directory into an ephemeral scratch path via APFS clonefile.
 pub fn apfs_clone_directory(src: &Path, dst: &Path) -> Result<(), DeltaError> {
     crate::delta::clone::reject_overlap(src, dst)?;
-    if !src.exists() {
+    if fs::symlink_metadata(src).is_err() {
         fs::create_dir_all(dst)?;
         return Ok(());
     }
@@ -28,9 +26,9 @@ pub fn apfs_clone_directory(src: &Path, dst: &Path) -> Result<(), DeltaError> {
         fs::create_dir_all(parent)?;
     }
 
-    // Ensure dst does not already exist as clonefile requires non-existing destination
-    if dst.exists() {
-        let _ = fs::remove_dir_all(dst);
+    // Ensure dst does not already exist as clonefile requires non-existing destination.
+    if fs::symlink_metadata(dst).is_ok() {
+        fs::remove_dir_all(dst)?;
     }
 
     let c_src = CString::new(src.as_os_str().as_bytes())
@@ -38,11 +36,12 @@ pub fn apfs_clone_directory(src: &Path, dst: &Path) -> Result<(), DeltaError> {
     let c_dst = CString::new(dst.as_os_str().as_bytes())
         .map_err(|e| DeltaError::ClonefileError(e.to_string()))?;
 
+    // SAFETY: `c_src` and `c_dst` are valid NUL-terminated paths and `CLONE_NOFOLLOW` prevents
+    // following a terminal symlink.
     let ret = unsafe { clonefile(c_src.as_ptr(), c_dst.as_ptr(), CLONE_NOFOLLOW) };
     if ret != 0 {
-        // Fallback for directory trees across non-APFS volumes or sub-paths
-        if dst.exists() {
-            let _ = fs::remove_dir_all(dst);
+        if fs::symlink_metadata(dst).is_ok() {
+            fs::remove_dir_all(dst)?;
         }
         fs::create_dir_all(dst)?;
         recursive_clone_or_copy(src, dst)?;
@@ -69,6 +68,7 @@ fn recursive_clone_or_copy(src: &Path, dst: &Path) -> Result<(), DeltaError> {
             .map_err(|e| DeltaError::ClonefileError(e.to_string()))?;
         let c_dst = CString::new(dst.as_os_str().as_bytes())
             .map_err(|e| DeltaError::ClonefileError(e.to_string()))?;
+        // SAFETY: `c_src` and `c_dst` are valid NUL-terminated file paths.
         if unsafe { clonefile(c_src.as_ptr(), c_dst.as_ptr(), CLONE_NOFOLLOW) } != 0 {
             fs::copy(src, dst)?;
         }

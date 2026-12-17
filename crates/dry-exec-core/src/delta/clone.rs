@@ -6,7 +6,7 @@ use std::path::Path;
 /// Reject destinations that overlap the source tree. Removing or cloning into an ancestor or
 /// descendant would otherwise delete the source before the clone starts.
 pub(super) fn reject_overlap(src: &Path, dst: &Path) -> Result<(), DeltaError> {
-    if !src.exists() {
+    if std::fs::symlink_metadata(src).is_err() {
         return Ok(());
     }
     let src_canonical = std::fs::canonicalize(src).map_err(DeltaError::IoError)?;
@@ -51,14 +51,12 @@ pub fn clone_directory(src: &Path, dst: &Path) -> Result<(), DeltaError> {
     crate::delta::macos_fs::apfs_clone_directory(src, dst)
 }
 
-/// Linux cannot clone a whole tree with one syscall; clone each regular file with `FICLONE` and
-/// fall back to a bounded copy only when the filesystem does not support reflinks.
+/// Clone each entry recursively on Linux using `FICLONE` reflinks for regular files and
+/// falling back to a full copy when the underlying filesystem lacks reflink support.
 #[cfg(target_os = "linux")]
 pub fn clone_directory(src: &Path, dst: &Path) -> Result<(), DeltaError> {
-    use std::ffi::CString;
     use std::fs::{self, File, OpenOptions};
     use std::io;
-    use std::os::unix::ffi::OsStrExt;
     use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
     use std::os::unix::io::AsRawFd;
 
@@ -71,6 +69,7 @@ pub fn clone_directory(src: &Path, dst: &Path) -> Result<(), DeltaError> {
             .create_new(true)
             .mode(mode & 0o7777)
             .open(dst)?;
+        // SAFETY: `FICLONE` operates on two open file descriptors; failure falls back cleanly to `io::copy`.
         let reflinked =
             unsafe { libc::ioctl(target.as_raw_fd(), FICLONE, source.as_raw_fd()) } == 0;
         if !reflinked {
@@ -79,20 +78,12 @@ pub fn clone_directory(src: &Path, dst: &Path) -> Result<(), DeltaError> {
         Ok(())
     }
 
-    fn clone_tree(src: &Path, dst: &Path) -> io::Result<()> {
+    fn clone_tree(src: &Path, dst: &Path) -> Result<(), DeltaError> {
         let metadata = fs::symlink_metadata(src)?;
         let file_type = metadata.file_type();
 
         if file_type.is_symlink() {
-            let target = fs::read_link(src)?;
-            let c_target = CString::new(target.as_os_str().as_bytes())
-                .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))?;
-            let c_dst = CString::new(dst.as_os_str().as_bytes())
-                .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))?;
-            let created = unsafe { libc::symlink(c_target.as_ptr(), c_dst.as_ptr()) };
-            if created != 0 {
-                return Err(io::Error::last_os_error());
-            }
+            std::os::unix::fs::symlink(fs::read_link(src)?, dst)?;
         } else if file_type.is_dir() {
             fs::create_dir(dst)?;
             for entry in fs::read_dir(src)? {
@@ -102,25 +93,30 @@ pub fn clone_directory(src: &Path, dst: &Path) -> Result<(), DeltaError> {
             fs::set_permissions(dst, fs::Permissions::from_mode(metadata.mode() & 0o7777))?;
         } else if file_type.is_file() {
             clone_file(src, dst, metadata.mode())?;
+        } else {
+            return Err(DeltaError::ClonefileError(format!(
+                "Unsupported workspace inode: {}",
+                src.display()
+            )));
         }
 
         Ok(())
     }
 
-    if !src.exists() {
+    if fs::symlink_metadata(src).is_err() {
         std::fs::create_dir_all(dst).map_err(DeltaError::IoError)?;
         return Ok(());
     }
     reject_overlap(src, dst)?;
 
-    if dst.exists() {
+    if fs::symlink_metadata(dst).is_ok() {
         std::fs::remove_dir_all(dst).map_err(DeltaError::IoError)?;
     }
     if let Some(parent) = dst.parent() {
         std::fs::create_dir_all(parent).map_err(DeltaError::IoError)?;
     }
 
-    clone_tree(src, dst).map_err(DeltaError::IoError)
+    clone_tree(src, dst)
 }
 
 #[cfg(test)]

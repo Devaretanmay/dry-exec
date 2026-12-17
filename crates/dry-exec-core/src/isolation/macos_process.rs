@@ -2,13 +2,13 @@
 
 use crate::error::{BoundaryExitStatus, IsolationError};
 use crate::isolation::macos_seatbelt::{
-    SeatbeltConfig, apply_seatbelt_profile, generate_seatbelt_profile,
+    SeatbeltConfig, apply_seatbelt_profile_cstr, generate_seatbelt_profile,
 };
-use std::io::{Read, Write};
-use std::os::unix::io::FromRawFd;
+use std::ffi::CString;
+use std::io::Read;
+use std::os::unix::io::{AsRawFd, FromRawFd};
 use std::os::unix::net::UnixStream;
 use std::path::Path;
-use std::time::{Duration, Instant};
 
 /// Resource limits and execution bounds for macOS Seatbelt commands.
 #[derive(Debug, Clone, Default)]
@@ -30,14 +30,20 @@ pub struct MacosCommandOutcome {
     pub stderr_truncated: bool,
 }
 
-fn read_pipe_bounded(fd: std::os::unix::io::RawFd, limit: Option<usize>) -> (Vec<u8>, bool) {
+fn read_pipe_bounded(
+    fd: std::os::unix::io::RawFd,
+    limit: Option<usize>,
+) -> std::io::Result<(Vec<u8>, bool)> {
     let mut output = Vec::new();
     let mut truncated = false;
+    // SAFETY: Caller transfers exclusive ownership of the open read end `fd` to this thread.
     let mut pipe = unsafe { std::fs::File::from_raw_fd(fd) };
     let mut buf = [0u8; 8192];
     loop {
         match pipe.read(&mut buf) {
-            Ok(0) | Err(_) => break,
+            Ok(0) => break,
+            Err(err) if err.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(err) => return Err(err),
             Ok(n) => match limit {
                 Some(cap) => {
                     if output.len() < cap {
@@ -54,12 +60,124 @@ fn read_pipe_bounded(fd: std::os::unix::io::RawFd, limit: Option<usize>) -> (Vec
             },
         }
     }
-    (output, truncated)
+    Ok((output, truncated))
+}
+
+fn write_all_fd(fd: std::os::unix::io::RawFd, bytes: &[u8]) {
+    let mut written = 0;
+    while written < bytes.len() {
+        // SAFETY: `fd` is an open writable descriptor; pointer stays within `bytes`.
+        let n = unsafe {
+            libc::write(
+                fd,
+                bytes[written..].as_ptr().cast::<libc::c_void>(),
+                bytes.len() - written,
+            )
+        };
+        if n <= 0 {
+            break;
+        }
+        written += n as usize;
+    }
+}
+
+/// Wait for `pid` to exit up to `timeout_ms` using macOS `kqueue` (`EVFILT_PROC`), killing its
+/// process group on timeout. Returns `Ok(Some(timeout_ms))` on timeout or `Ok(None)` on exit.
+fn wait_with_kqueue_timeout(
+    pid: libc::pid_t,
+    timeout_ms: Option<u64>,
+    status: &mut libc::c_int,
+) -> Result<Option<u64>, IsolationError> {
+    let Some(limit_ms) = timeout_ms.filter(|&ms| ms > 0) else {
+        // SAFETY: `pid > 0`, `status` is a valid stack out-pointer.
+        let rc = unsafe { libc::waitpid(pid, status, 0) };
+        if rc < 0 {
+            return Err(IsolationError::ProcessFailure(format!(
+                "waitpid() failed: errno {}",
+                std::io::Error::last_os_error()
+            )));
+        }
+        return Ok(None);
+    };
+
+    // SAFETY: `kqueue()` allocates a kernel event queue descriptor checked for `< 0`.
+    let kq = unsafe { libc::kqueue() };
+    if kq < 0 {
+        return Err(IsolationError::ProcessFailure(format!(
+            "kqueue() failed: errno {}",
+            std::io::Error::last_os_error()
+        )));
+    }
+
+    let ident = usize::try_from(pid).map_err(|_| {
+        // SAFETY: `kq` is a valid open file descriptor.
+        unsafe { libc::close(kq) };
+        IsolationError::ProcessFailure(format!("Invalid child pid {pid}"))
+    })?;
+
+    let kev = libc::kevent {
+        ident,
+        filter: libc::EVFILT_PROC,
+        flags: libc::EV_ADD | libc::EV_ONESHOT,
+        fflags: libc::NOTE_EXIT,
+        data: 0,
+        udata: std::ptr::null_mut(),
+    };
+    let mut out_kev = libc::kevent {
+        ident: 0,
+        filter: 0,
+        flags: 0,
+        fflags: 0,
+        data: 0,
+        udata: std::ptr::null_mut(),
+    };
+    let ts = libc::timespec {
+        tv_sec: i64::try_from(limit_ms / 1000).unwrap_or(i64::MAX),
+        tv_nsec: i64::try_from((limit_ms % 1000) * 1_000_000).unwrap_or(0),
+    };
+
+    // Register & wait for child exit in one syscall. If the child exited before registration,
+    // `kevent` sets `EV_ERROR` with `ESRCH` or returns `> 0` immediately.
+    // SAFETY: `kq`, `&kev`, `&mut out_kev`, and `&ts` are valid stack arguments.
+    let nev = unsafe { libc::kevent(kq, &kev, 1, &mut out_kev, 1, &ts) };
+    // SAFETY: `kq` is no longer needed once `kevent` returns.
+    unsafe { libc::close(kq) };
+
+    if nev < 0 {
+        let err = std::io::Error::last_os_error();
+        if err.raw_os_error() != Some(libc::ESRCH) {
+            // SAFETY: Terminate child group cleanly if monitoring failed unexpectedly.
+            unsafe {
+                libc::kill(-pid, libc::SIGKILL);
+                libc::waitpid(pid, status, 0);
+            }
+            return Err(IsolationError::ProcessFailure(format!(
+                "kevent() failed: errno {err}"
+            )));
+        }
+    } else if nev == 0 {
+        // SAFETY: Timeout elapsed; reap the isolated process group before returning.
+        unsafe {
+            libc::kill(-pid, libc::SIGKILL);
+            libc::kill(pid, libc::SIGKILL);
+            libc::waitpid(pid, status, 0);
+        }
+        return Ok(Some(limit_ms));
+    }
+
+    // SAFETY: Child exited (or `EVFILT_PROC` returned); collect wait status cleanly.
+    if unsafe { libc::waitpid(pid, status, 0) } < 0 {
+        return Err(IsolationError::ProcessFailure(format!(
+            "waitpid() failed: errno {}",
+            std::io::Error::last_os_error()
+        )));
+    }
+    Ok(None)
 }
 
 /// Executes an action within a child process locked down by a macOS Seatbelt profile.
 pub fn execute_macos_isolated_process<F>(
-    _scratch_dir: &Path,
+    scratch_dir: &Path,
     seatbelt_config: &SeatbeltConfig,
     action: F,
 ) -> Result<i32, IsolationError>
@@ -67,9 +185,23 @@ where
     F: FnOnce() -> i32,
 {
     let profile = generate_seatbelt_profile(seatbelt_config);
-    let (mut setup_reader, mut setup_writer) = UnixStream::pair()
+    let profile_cstr = CString::new(profile)
+        .map_err(|e| IsolationError::SeatbeltFailure(format!("Invalid CString profile: {e}")))?;
+    let scratch_cstr = if scratch_dir.as_os_str().is_empty() {
+        None
+    } else {
+        Some(
+            CString::new(scratch_dir.to_string_lossy().as_bytes()).map_err(|e| {
+                IsolationError::ProcessFailure(format!("scratch path contains NUL byte: {e}"))
+            })?,
+        )
+    };
+    let (mut setup_reader, setup_writer) = UnixStream::pair()
         .map_err(|error| IsolationError::ProcessFailure(format!("setup channel: {error}")))?;
+    let setup_fd = setup_writer.as_raw_fd();
 
+    // SAFETY: `fork()` creates a child process; child applies Seatbelt profile without heap
+    // allocations in the setup error path before invoking `action` and calling `_exit`.
     unsafe {
         let pid = libc::fork();
         if pid < 0 {
@@ -80,19 +212,22 @@ where
         }
 
         if pid == 0 {
-            // Child: lock down process with irreversible Seatbelt profile
-            if let Err(e) = apply_seatbelt_profile(&profile) {
-                let _ = setup_writer.write_all(e.to_string().as_bytes());
+            if let Err(e) = apply_seatbelt_profile_cstr(&profile_cstr) {
+                write_all_fd(setup_fd, e.to_string().as_bytes());
                 libc::_exit(126);
             }
-            drop(setup_writer);
+            if let Some(ref sc) = scratch_cstr
+                && libc::chdir(sc.as_ptr()) != 0
+            {
+                write_all_fd(setup_fd, b"sandboxed chdir failed\n");
+                libc::_exit(126);
+            }
+            libc::close(setup_fd);
 
-            // Execute isolated action within kernel boundary
             let status = action();
             libc::_exit(status);
         } else {
             drop(setup_writer);
-            // Parent supervisor: await child termination
             let mut status = 0;
             let res = libc::waitpid(pid, &mut status, 0);
             if res < 0 {
@@ -169,23 +304,25 @@ pub fn execute_macos_command_with_limits(
         ));
     }
     let profile = generate_seatbelt_profile(seatbelt_config);
-    let (mut setup_reader, mut setup_writer) = UnixStream::pair()
+    let profile_cstr = CString::new(profile)
+        .map_err(|e| IsolationError::SeatbeltFailure(format!("Invalid CString profile: {e}")))?;
+    let (mut setup_reader, setup_writer) = UnixStream::pair()
         .map_err(|error| IsolationError::ProcessFailure(format!("setup channel: {error}")))?;
-    let argv: Vec<std::ffi::CString> = command
+    let setup_fd = setup_writer.as_raw_fd();
+    let argv: Vec<CString> = command
         .iter()
         .map(|part| {
-            std::ffi::CString::new(part.as_str()).map_err(|e| {
+            CString::new(part.as_str()).map_err(|e| {
                 IsolationError::ProcessFailure(format!("command contains NUL byte: {e}"))
             })
         })
         .collect::<Result<_, _>>()?;
-    let scratch_cstr =
-        std::ffi::CString::new(scratch_dir.to_string_lossy().as_bytes()).map_err(|e| {
-            IsolationError::ProcessFailure(format!("scratch path contains NUL byte: {e}"))
-        })?;
+    let scratch_cstr = CString::new(scratch_dir.to_string_lossy().as_bytes()).map_err(|e| {
+        IsolationError::ProcessFailure(format!("scratch path contains NUL byte: {e}"))
+    })?;
     let proxy_cstr = proxy_url
         .map(|url| {
-            std::ffi::CString::new(url).map_err(|e| {
+            CString::new(url).map_err(|e| {
                 IsolationError::ProcessFailure(format!("proxy URL contains NUL byte: {e}"))
             })
         })
@@ -193,6 +330,9 @@ pub fn execute_macos_command_with_limits(
     let mut argv_ptrs: Vec<*const libc::c_char> = argv.iter().map(|part| part.as_ptr()).collect();
     argv_ptrs.push(std::ptr::null());
 
+    // SAFETY: Pipe descriptors, `fork`, Seatbelt installation, and `execvp` follow POSIX fd
+    // ownership discipline; child writes setup diagnostics to `setup_fd` without allocations on the
+    // normal path and terminates via `_exit` on failure.
     unsafe {
         let mut stdout_pipe_fds = [0; 2];
         if libc::pipe(stdout_pipe_fds.as_mut_ptr()) != 0 {
@@ -225,25 +365,29 @@ pub fn execute_macos_command_with_limits(
         }
         if pid == 0 {
             // Isolate into its own process group so timeout termination reaps every descendant.
-            let _ = libc::setpgid(0, 0);
+            if libc::setpgid(0, 0) != 0 {
+                write_all_fd(setup_fd, b"setpgid failed\n");
+                libc::_exit(126);
+            }
             libc::close(stdout_pipe_fds[0]);
             libc::close(stderr_pipe_fds[0]);
             if libc::dup2(stdout_pipe_fds[1], libc::STDOUT_FILENO) < 0
                 || libc::dup2(stderr_pipe_fds[1], libc::STDERR_FILENO) < 0
             {
+                write_all_fd(setup_fd, b"stdio dup2 failed\n");
                 libc::_exit(126);
             }
             libc::close(stdout_pipe_fds[1]);
             libc::close(stderr_pipe_fds[1]);
-            if let Err(error) = apply_seatbelt_profile(&profile) {
-                let _ = setup_writer.write_all(error.to_string().as_bytes());
+            if apply_seatbelt_profile_cstr(&profile_cstr).is_err() {
+                write_all_fd(setup_fd, b"sandbox_init failed in isolated child\n");
                 libc::_exit(126);
             }
             if libc::chdir(scratch_cstr.as_ptr()) != 0 {
-                let _ = setup_writer.write_all(b"sandboxed chdir failed\n");
+                write_all_fd(setup_fd, b"sandboxed chdir failed\n");
                 libc::_exit(126);
             }
-            drop(setup_writer);
+            libc::close(setup_fd);
             if let Some(proxy) = &proxy_cstr {
                 for key in [
                     c"HTTP_PROXY",
@@ -273,39 +417,20 @@ pub fn execute_macos_command_with_limits(
             std::thread::spawn(move || read_pipe_bounded(stderr_pipe_fds[0], max_err));
 
         let mut status = 0;
-        let mut timed_out_ms = None;
-        if let Some(limit_ms) = limits.timeout_ms.filter(|&ms| ms > 0) {
-            let deadline = Instant::now() + Duration::from_millis(limit_ms);
-            loop {
-                let waited = libc::waitpid(pid, &mut status, libc::WNOHANG);
-                if waited < 0 {
-                    let _ = libc::kill(-pid, libc::SIGKILL);
-                    return Err(IsolationError::ProcessFailure(format!(
-                        "waitpid() failed: errno {}",
-                        std::io::Error::last_os_error()
-                    )));
-                }
-                if waited == pid {
-                    break;
-                }
-                if Instant::now() >= deadline {
-                    let _ = libc::kill(-pid, libc::SIGKILL);
-                    let _ = libc::kill(pid, libc::SIGKILL);
-                    let _ = libc::waitpid(pid, &mut status, 0);
-                    timed_out_ms = Some(limit_ms);
-                    break;
-                }
-                std::thread::sleep(Duration::from_millis(5));
-            }
-        } else if libc::waitpid(pid, &mut status, 0) < 0 {
-            return Err(IsolationError::ProcessFailure(format!(
-                "waitpid() failed: errno {}",
-                std::io::Error::last_os_error()
-            )));
-        }
+        let timed_out_ms = wait_with_kqueue_timeout(pid, limits.timeout_ms, &mut status)?;
 
-        let (stdout, stdout_truncated) = stdout_reader.join().unwrap_or_default();
-        let (stderr, stderr_truncated) = stderr_reader.join().unwrap_or_default();
+        let (stdout, stdout_truncated) = stdout_reader
+            .join()
+            .map_err(|_| {
+                IsolationError::ProcessFailure("stdout reader thread panicked".to_string())
+            })?
+            .map_err(|e| IsolationError::ProcessFailure(format!("stdout pipe read: {e}")))?;
+        let (stderr, stderr_truncated) = stderr_reader
+            .join()
+            .map_err(|_| {
+                IsolationError::ProcessFailure("stderr reader thread panicked".to_string())
+            })?
+            .map_err(|e| IsolationError::ProcessFailure(format!("stderr pipe read: {e}")))?;
         let mut setup_error = String::new();
         setup_reader
             .read_to_string(&mut setup_error)

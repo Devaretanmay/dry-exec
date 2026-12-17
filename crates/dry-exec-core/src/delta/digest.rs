@@ -43,7 +43,9 @@ impl Sha256 {
     }
 
     pub fn update(&mut self, data: &[u8]) {
-        self.total_bits = self.total_bits.wrapping_add((data.len() as u64) * 8);
+        self.total_bits = self
+            .total_bits
+            .wrapping_add((data.len() as u64).wrapping_mul(8));
         let mut offset = 0;
 
         if self.block_len > 0 {
@@ -173,6 +175,28 @@ pub fn hex_encode(bytes: &[u8]) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use proptest::prelude::*;
+
+    proptest! {
+        #[test]
+        fn sha256_streaming_matches_single_shot_and_hex_format(
+            chunks in prop::collection::vec(prop::collection::vec(any::<u8>(), 0..256), 0..16)
+        ) {
+            let mut joined = Vec::new();
+            let mut hasher = Sha256::new();
+            for chunk in &chunks {
+                joined.extend_from_slice(chunk);
+                hasher.update(chunk);
+            }
+            let streamed = hex_encode(&hasher.finalize());
+            let mut one_shot = Sha256::new();
+            one_shot.update(&joined);
+            let single = hex_encode(&one_shot.finalize());
+            prop_assert_eq!(&streamed, &single);
+            prop_assert_eq!(streamed.len(), 64);
+            prop_assert!(streamed.bytes().all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase()));
+        }
+    }
 
     #[test]
     fn matches_nist_sha256_vectors() {

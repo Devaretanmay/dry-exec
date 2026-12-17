@@ -1,6 +1,6 @@
 //! Ephemeral filesystem inode diffing engine.
 
-use crate::delta::digest::sha256_file;
+use crate::delta::digest::Sha256;
 use crate::delta::types::{ByteDelta, FsCaptureInfo, FsMutation};
 use crate::error::DeltaError;
 use std::collections::HashMap;
@@ -83,7 +83,6 @@ impl FsSnapshot {
 
         let mut mutations = Vec::new();
 
-        // 1. Detect Created and Modified inodes
         for (rel_path, current) in &current_records {
             match self.records.get(rel_path) {
                 None => {
@@ -118,15 +117,23 @@ impl FsSnapshot {
                         let current_target =
                             std::fs::read_link(&current_path).map_err(DeltaError::IoError)?;
                         if previous_target != current_target {
-                            let orig = previous_target.to_string_lossy().as_bytes().to_vec();
-                            let mut_bytes = current_target.to_string_lossy().as_bytes().to_vec();
+                            let cap = usize::try_from(max_capture_bytes).unwrap_or(usize::MAX);
+                            let full_orig =
+                                previous_target.to_string_lossy().into_owned().into_bytes();
+                            let full_mut =
+                                current_target.to_string_lossy().into_owned().into_bytes();
+                            let orig_len = full_orig.len();
+                            let mut_len = full_mut.len();
+                            let orig = full_orig.into_iter().take(cap).collect::<Vec<_>>();
+                            let mut_bytes = full_mut.into_iter().take(cap).collect::<Vec<_>>();
+                            let truncated = orig.len() < orig_len || mut_bytes.len() < mut_len;
                             let capture = FsCaptureInfo {
-                                original_size: orig.len() as u64,
-                                mutated_size: mut_bytes.len() as u64,
+                                original_size: orig_len as u64,
+                                mutated_size: mut_len as u64,
                                 captured_original_bytes: orig.len(),
                                 captured_mutated_bytes: mut_bytes.len(),
-                                truncated: false,
-                                capture_complete: true,
+                                truncated,
+                                capture_complete: !truncated,
                                 original_sha256: None,
                                 mutated_sha256: None,
                             };
@@ -146,12 +153,9 @@ impl FsSnapshot {
                     // Clone-based trials give every cloned inode a fresh mtime, so metadata
                     // comparison would report untouched files as modified. Compare content and
                     // derive the byte payload and completeness metadata from the retained baseline.
-                    if let Some((deltas, capture)) = diff_file_bytes(
-                        &previous_path,
-                        &current_path,
-                        current.size,
-                        max_capture_bytes,
-                    )? {
+                    if let Some((deltas, capture)) =
+                        diff_file_bytes(&previous_path, &current_path, max_capture_bytes)?
+                    {
                         mutations.push(FsMutation::Modified {
                             path: rel_path.clone(),
                             deltas,
@@ -162,7 +166,6 @@ impl FsSnapshot {
             }
         }
 
-        // 2. Detect Deleted inodes
         for rel_path in self.records.keys() {
             if !current_records.contains_key(rel_path) {
                 mutations.push(FsMutation::Deleted {
@@ -176,31 +179,100 @@ impl FsSnapshot {
     }
 }
 
-/// Compare a baseline file with its post-execution counterpart, returning a byte delta and capture
-/// completeness metadata only when content actually differs. Symbolic links are not followed.
+fn open_regular_nofollow(path: &Path) -> Result<Option<(std::fs::File, u64)>, DeltaError> {
+    use std::os::unix::fs::OpenOptionsExt;
+
+    let file = match std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW)
+        .open(path)
+    {
+        Ok(f) => f,
+        Err(err)
+            if matches!(
+                err.raw_os_error(),
+                Some(libc::ELOOP) | Some(libc::ENXIO) | Some(libc::ENOENT)
+            ) =>
+        {
+            return Ok(None);
+        }
+        Err(err) => return Err(DeltaError::IoError(err)),
+    };
+    let meta = file.metadata().map_err(DeltaError::IoError)?;
+    if !meta.file_type().is_file() {
+        return Ok(None);
+    }
+    Ok(Some((file, meta.len())))
+}
+
+/// Compare two regular files via a single `O_NOFOLLOW` pass per file, streaming equality, full
+/// SHA-256 digests, and bounded prefix capture without re-opening by pathname.
 fn diff_file_bytes(
     previous: &Path,
     current: &Path,
-    current_size: u64,
     max_capture_bytes: u64,
 ) -> Result<Option<(Vec<ByteDelta>, FsCaptureInfo)>, DeltaError> {
-    if !is_regular_file(previous) || !is_regular_file(current) {
+    let Some((mut prev_file, previous_size)) = open_regular_nofollow(previous)? else {
+        return Ok(None);
+    };
+    let Some((mut curr_file, current_size)) = open_regular_nofollow(current)? else {
+        return Ok(None);
+    };
+
+    let cap_usize = usize::try_from(max_capture_bytes).unwrap_or(usize::MAX);
+    let mut prev_hasher = Sha256::new();
+    let mut curr_hasher = Sha256::new();
+    let mut original = Vec::with_capacity(cap_usize.min(previous_size as usize));
+    let mut mutated = Vec::with_capacity(cap_usize.min(current_size as usize));
+    let mut identical = previous_size == current_size;
+
+    let mut prev_buf = [0u8; 64 * 1024];
+    let mut curr_buf = [0u8; 64 * 1024];
+    let mut prev_eof = false;
+    let mut curr_eof = false;
+
+    while !prev_eof || !curr_eof {
+        let p_n = if prev_eof {
+            0
+        } else {
+            let n = read_chunk_retry(&mut prev_file, &mut prev_buf).map_err(DeltaError::IoError)?;
+            if n == 0 {
+                prev_eof = true;
+            } else {
+                prev_hasher.update(&prev_buf[..n]);
+                if original.len() < cap_usize {
+                    let take = (cap_usize - original.len()).min(n);
+                    original.extend_from_slice(&prev_buf[..take]);
+                }
+            }
+            n
+        };
+
+        let c_n = if curr_eof {
+            0
+        } else {
+            let n = read_chunk_retry(&mut curr_file, &mut curr_buf).map_err(DeltaError::IoError)?;
+            if n == 0 {
+                curr_eof = true;
+            } else {
+                curr_hasher.update(&curr_buf[..n]);
+                if mutated.len() < cap_usize {
+                    let take = (cap_usize - mutated.len()).min(n);
+                    mutated.extend_from_slice(&curr_buf[..take]);
+                }
+            }
+            n
+        };
+
+        if identical && (p_n != c_n || prev_buf[..p_n] != curr_buf[..c_n]) {
+            identical = false;
+        }
+    }
+
+    if identical {
         return Ok(None);
     }
 
-    let previous_size = std::fs::metadata(previous)
-        .map_err(DeltaError::IoError)?
-        .len();
-    if previous_size == current_size
-        && files_equal(previous, current).map_err(DeltaError::IoError)?
-    {
-        return Ok(None);
-    }
-
-    let original = read_capped(previous, max_capture_bytes)?;
-    let mutated = read_capped(current, max_capture_bytes)?;
-    let original_sha256 = Some(sha256_file(previous).map_err(DeltaError::IoError)?);
-    let mutated_sha256 = Some(sha256_file(current).map_err(DeltaError::IoError)?);
     let captured_original_bytes = original.len();
     let captured_mutated_bytes = mutated.len();
     let truncated = (captured_original_bytes as u64) < previous_size
@@ -213,8 +285,8 @@ fn diff_file_bytes(
         captured_mutated_bytes,
         truncated,
         capture_complete: !truncated,
-        original_sha256,
-        mutated_sha256,
+        original_sha256: Some(prev_hasher.finalize()),
+        mutated_sha256: Some(curr_hasher.finalize()),
     };
 
     Ok(Some((
@@ -227,44 +299,17 @@ fn diff_file_bytes(
     )))
 }
 
-/// Whether the path is a regular file without following a terminal symbolic link.
-fn is_regular_file(path: &Path) -> bool {
-    std::fs::symlink_metadata(path)
-        .map(|metadata| metadata.file_type().is_file())
-        .unwrap_or(false)
-}
-
-/// Streaming content comparison that keeps memory bounded for large files.
-fn files_equal(left: &Path, right: &Path) -> std::io::Result<bool> {
-    let mut left = std::fs::File::open(left)?;
-    let mut right = std::fs::File::open(right)?;
-    let mut left_buf = [0u8; 64 * 1024];
-    let mut right_buf = [0u8; 64 * 1024];
-
+fn read_chunk_retry(file: &mut std::fs::File, buf: &mut [u8]) -> std::io::Result<usize> {
     loop {
-        let left_read = left.read(&mut left_buf)?;
-        let right_read = right.read(&mut right_buf)?;
-        if left_read != right_read || left_buf[..left_read] != right_buf[..right_read] {
-            return Ok(false);
-        }
-        if left_read == 0 {
-            return Ok(true);
+        match file.read(buf) {
+            Ok(n) => return Ok(n),
+            Err(err) if err.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(err) => return Err(err),
         }
     }
 }
 
-/// Read at most `limit` bytes from the start of a regular file.
-fn read_capped(path: &Path, limit: u64) -> Result<Vec<u8>, DeltaError> {
-    let mut bytes = Vec::new();
-    std::fs::File::open(path)
-        .map_err(DeltaError::IoError)?
-        .take(limit)
-        .read_to_end(&mut bytes)
-        .map_err(DeltaError::IoError)?;
-    Ok(bytes)
-}
-
-/// Recursively traverses directory using low-level stat calls for efficiency.
+/// Recursively traverses a directory via `symlink_metadata`.
 fn traverse_dir(
     base_root: &Path,
     current_dir: &Path,
@@ -293,7 +338,7 @@ fn traverse_dir(
     Ok(())
 }
 
-/// Retrieve inode metadata using standard library MetadataExt.
+/// Retrieve inode metadata via `std::fs::symlink_metadata`.
 fn stat_path(path: &Path) -> Result<InodeRecord, DeltaError> {
     use std::os::unix::fs::MetadataExt;
     let meta = std::fs::symlink_metadata(path)?;
@@ -302,15 +347,47 @@ fn stat_path(path: &Path) -> Result<InodeRecord, DeltaError> {
         mode: meta.mode(),
         size: meta.size(),
         mtime_sec: meta.mtime(),
-        mtime_nsec: meta.mtime_nsec() as u32,
+        mtime_nsec: u32::try_from(meta.mtime_nsec()).unwrap_or(0),
     })
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use proptest::prelude::*;
     use std::fs;
     use tempfile::tempdir;
+
+    proptest! {
+        #[test]
+        fn diff_file_bytes_respects_capture_cap_and_truncation_invariants(
+            orig in prop::collection::vec(any::<u8>(), 0..128),
+            curr in prop::collection::vec(any::<u8>(), 0..128),
+            cap in 0u64..160
+        ) {
+            let dir = tempdir().unwrap();
+            let orig_path = dir.path().join("orig.bin");
+            let curr_path = dir.path().join("curr.bin");
+            fs::write(&orig_path, &orig).unwrap();
+            fs::write(&curr_path, &curr).unwrap();
+
+            let result = diff_file_bytes(&orig_path, &curr_path, cap).unwrap();
+            if orig == curr {
+                prop_assert!(result.is_none());
+            } else {
+                let (deltas, capture) = result.expect("changed bytes produce capture");
+                prop_assert_eq!(deltas.len(), 1);
+                prop_assert_eq!(capture.original_size, orig.len() as u64);
+                prop_assert_eq!(capture.mutated_size, curr.len() as u64);
+                prop_assert_eq!(capture.captured_original_bytes, orig.len().min(cap as usize));
+                prop_assert_eq!(capture.captured_mutated_bytes, curr.len().min(cap as usize));
+                let expect_complete = (orig.len() as u64) <= cap && (curr.len() as u64) <= cap;
+                prop_assert_eq!(capture.capture_complete, expect_complete);
+                prop_assert_eq!(capture.truncated, !expect_complete);
+                prop_assert_ne!(capture.original_sha256, capture.mutated_sha256);
+            }
+        }
+    }
 
     #[test]
     fn content_diff_reports_modified_bytes_and_ignores_identical_mtime_changes() {

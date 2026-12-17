@@ -87,7 +87,7 @@ pub fn restrict_root_readonly() -> Result<(), IsolationError> {
 
         if mountpoint == Path::new("/dev/shm") || mountpoint == Path::new("/dev/mqueue") {
             // Shared-memory and message-queue mounts are host-backed and must not stay writable.
-            let _ = remount_readonly(&mountpoint);
+            remount_readonly(&mountpoint)?;
             continue;
         }
 

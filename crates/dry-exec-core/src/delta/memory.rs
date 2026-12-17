@@ -6,8 +6,23 @@ use std::fs::OpenOptions;
 #[cfg(target_os = "linux")]
 use std::io::Write;
 use std::ptr::NonNull;
+use std::sync::OnceLock;
 
+/// Baseline 4 KiB page constant retained for compatibility; runtime allocations query [`system_page_size`].
 pub const PAGE_SIZE: usize = 4096;
+
+/// Returns the host OS page size in bytes (`sysconf(_SC_PAGESIZE)`), falling back to [`PAGE_SIZE`].
+pub fn system_page_size() -> usize {
+    static CACHED: OnceLock<usize> = OnceLock::new();
+    *CACHED.get_or_init(|| {
+        // SAFETY: `sysconf(_SC_PAGESIZE)` reads a process-invariant integer with no pointer args.
+        let raw = unsafe { libc::sysconf(libc::_SC_PAGESIZE) };
+        usize::try_from(raw)
+            .ok()
+            .filter(|&sz| sz >= PAGE_SIZE && sz.is_power_of_two())
+            .unwrap_or(PAGE_SIZE)
+    })
+}
 
 /// Ephemeral anonymous memory region backed by Copy-on-Write kernel mappings.
 #[derive(Debug)]
@@ -16,12 +31,14 @@ pub struct AnonymousMemoryRegion {
     len: usize,
 }
 
-// Memory mapping can be shared across control plane threads safely.
+// SAFETY: `AnonymousMemoryRegion` exclusively owns an anonymous private `mmap` allocation
+// unmapped only on `Drop` (`&mut self`), so sharing `&AnonymousMemoryRegion` across threads is sound.
 unsafe impl Send for AnonymousMemoryRegion {}
+// SAFETY: `&AnonymousMemoryRegion` exposes only immutable slice access to owned memory.
 unsafe impl Sync for AnonymousMemoryRegion {}
 
 impl AnonymousMemoryRegion {
-    /// Allocate an anonymous memory region mapped with MAP_PRIVATE.
+    /// Allocate an anonymous memory region mapped with `MAP_PRIVATE`.
     pub fn allocate(len: usize) -> Result<Self, DeltaError> {
         if len == 0 {
             return Err(DeltaError::MmapFailure(
@@ -29,9 +46,16 @@ impl AnonymousMemoryRegion {
             ));
         }
 
-        // Align length to page size boundary
-        let aligned_len = (len + PAGE_SIZE - 1) & !(PAGE_SIZE - 1);
+        let page_size = system_page_size();
+        let aligned_len = len
+            .checked_add(page_size - 1)
+            .map(|sum| sum & !(page_size - 1))
+            .ok_or_else(|| {
+                DeltaError::MmapFailure("Allocation length overflows address space".into())
+            })?;
 
+        // SAFETY: `mmap` with `MAP_PRIVATE | MAP_ANONYMOUS` and `fd = -1` allocates a fresh
+        // zero-initialized mapping; return value is checked against `MAP_FAILED`.
         let ptr = unsafe {
             libc::mmap(
                 std::ptr::null_mut(),
@@ -50,10 +74,11 @@ impl AnonymousMemoryRegion {
             )));
         }
 
-        // Byte-precise delta tracking requires 4KB page-table granularity: a transparent huge
+        // Byte-precise delta tracking requires base page-table granularity: a transparent huge
         // page marks an entire 2MB range soft-dirty for a single byte mutation, which defeats
         // the O(P_dirty) scan bound by forcing reads of untouched pages.
         #[cfg(target_os = "linux")]
+        // SAFETY: `[ptr, ptr + aligned_len)` is a valid page-aligned anonymous mapping.
         unsafe {
             let _ = libc::madvise(ptr, aligned_len, libc::MADV_NOHUGEPAGE);
         }
@@ -70,10 +95,12 @@ impl AnonymousMemoryRegion {
     }
 
     pub fn as_slice(&self) -> &[u8] {
+        // SAFETY: `self.ptr` points to `self.len` initialized bytes for `&self`'s lifetime.
         unsafe { std::slice::from_raw_parts(self.ptr.as_ptr(), self.len) }
     }
 
     pub fn as_mut_slice(&mut self) -> &mut [u8] {
+        // SAFETY: `&mut self` grants exclusive access to the `self.len` initialized bytes at `self.ptr`.
         unsafe { std::slice::from_raw_parts_mut(self.ptr.as_ptr(), self.len) }
     }
 
@@ -88,6 +115,7 @@ impl AnonymousMemoryRegion {
 
 impl Drop for AnonymousMemoryRegion {
     fn drop(&mut self) {
+        // SAFETY: `self.ptr` and `self.len` match the `mmap` allocation owned exclusively by `self`.
         unsafe {
             let _ = libc::munmap(self.ptr.as_ptr() as *mut libc::c_void, self.len);
         }
@@ -124,6 +152,8 @@ pub fn read_process_memory(
         iov_len: dest.len(),
     };
 
+    // SAFETY: `local_iov` points to `dest[..dest.len()]` and `remote_iov` is read safely by kernel
+    // `process_vm_readv` across address space boundaries without dereferencing in the caller.
     let res = unsafe {
         libc::process_vm_readv(
             pid,
@@ -139,7 +169,6 @@ pub fn read_process_memory(
         return Ok(());
     }
 
-    // Fallback: Read directly from /proc/[pid]/mem
     let mem_path = format!("/proc/{pid}/mem");
     let file = OpenOptions::new().read(true).open(&mem_path).map_err(|e| {
         DeltaError::ProcessMemoryError {

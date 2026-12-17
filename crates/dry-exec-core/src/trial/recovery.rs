@@ -134,7 +134,7 @@ impl TransactionJournal {
         file.sync_all()?;
         drop(file);
         fs::rename(&tmp_path, &manifest_path)?;
-        fsync_dir(&self.dir);
+        fsync_dir(&self.dir)?;
         Ok(())
     }
 
@@ -204,8 +204,10 @@ impl TransactionJournal {
     /// On clean completion removes the journal directory; on failure marks `RECOVERY_NEEDED` and
     /// preserves the journal and backup payloads on disk.
     pub fn restore_and_cleanup(&mut self, workspace: &Path) -> Result<(), String> {
-        let _ = self.set_status(JournalStatus::RollingBack);
         let mut errors = Vec::new();
+        if let Err(err) = self.set_status(JournalStatus::RollingBack) {
+            errors.push(format!("update journal status: {err}"));
+        }
 
         for entry in self.entries.iter().rev() {
             match entry {
@@ -221,6 +223,11 @@ impl TransactionJournal {
                 } => {
                     let target = workspace.join(rel_path);
                     let backup = self.dir.join(backup_name);
+                    // Only replace `target` when `backup` actually exists on disk; a crash between
+                    // writing the journal intent and renaming `target` leaves `target` intact.
+                    if !target_exists(&backup) {
+                        continue;
+                    }
                     if target_exists(&target)
                         && let Err(err) = remove_path_if_exists(&target)
                     {
@@ -233,16 +240,16 @@ impl TransactionJournal {
                         errors.push(format!("mkdir {}: {err}", parent.display()));
                         continue;
                     }
-                    if target_exists(&backup) {
-                        if let Err(err) = fs::rename(&backup, &target) {
-                            errors.push(format!(
-                                "restore {} -> {}: {err}",
-                                backup.display(),
-                                target.display()
-                            ));
-                        } else if let Some(parent) = target.parent() {
-                            fsync_dir(parent);
-                        }
+                    if let Err(err) = fs::rename(&backup, &target) {
+                        errors.push(format!(
+                            "restore {} -> {}: {err}",
+                            backup.display(),
+                            target.display()
+                        ));
+                    } else if let Some(parent) = target.parent()
+                        && let Err(err) = fsync_dir(parent)
+                    {
+                        errors.push(format!("fsync {}: {err}", parent.display()));
                     }
                 }
                 JournalEntry::CreatedDir { .. } => {}
@@ -251,13 +258,28 @@ impl TransactionJournal {
 
         for entry in self.entries.iter().rev() {
             if let JournalEntry::CreatedDir { rel_path } = entry {
-                let _ = fs::remove_dir(workspace.join(rel_path));
+                match fs::remove_dir(workspace.join(rel_path)) {
+                    Ok(()) => {}
+                    Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+                    Err(err) if err.kind() == std::io::ErrorKind::DirectoryNotEmpty => {}
+                    Err(err) => errors.push(format!("rmdir {}: {err}", rel_path.display())),
+                }
             }
         }
 
+        if errors.is_empty()
+            && let Err(err) = fsync_dir(workspace)
+        {
+            errors.push(format!("fsync {}: {err}", workspace.display()));
+        }
+
+        if errors.is_empty()
+            && let Err(err) = fs::remove_dir_all(&self.dir)
+        {
+            errors.push(format!("remove journal {}: {err}", self.dir.display()));
+        }
+
         if errors.is_empty() {
-            fsync_dir(workspace);
-            let _ = fs::remove_dir_all(&self.dir);
             Ok(())
         } else {
             let _ = self.set_status(JournalStatus::RecoveryNeeded);
@@ -308,10 +330,9 @@ pub fn recover_workspace_journals(workspace: &Path) -> Result<usize, String> {
     Ok(recovered)
 }
 
-pub(crate) fn fsync_dir(dir: &Path) {
-    if let Ok(file) = fs::File::open(dir) {
-        let _ = file.sync_all();
-    }
+pub(crate) fn fsync_dir(dir: &Path) -> std::io::Result<()> {
+    let file = fs::File::open(dir)?;
+    file.sync_all()
 }
 
 fn target_exists(path: &Path) -> bool {
@@ -371,5 +392,74 @@ fn hex_nibble(b: u8) -> Result<u8, String> {
         b'a'..=b'f' => Ok(b - b'a' + 10),
         b'A'..=b'F' => Ok(b - b'A' + 10),
         other => Err(format!("Invalid hex byte {other}")),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use proptest::prelude::*;
+    use tempfile::tempdir;
+
+    #[test]
+    fn recovery_preserves_target_when_crash_happens_before_backup_rename() {
+        let dir = tempdir().unwrap();
+        let ws = dir.path();
+        fs::write(ws.join("intact.txt"), "must-not-be-deleted").unwrap();
+
+        let mut journal = TransactionJournal::create(ws).unwrap();
+        journal
+            .record(JournalEntry::BackupTarget {
+                rel_path: PathBuf::from("intact.txt"),
+                backup_name: "bak_never_created".to_string(),
+            })
+            .unwrap();
+        drop(journal);
+
+        let recovered = recover_workspace_journals(ws).unwrap();
+        assert_eq!(recovered, 1);
+        assert_eq!(
+            fs::read_to_string(ws.join("intact.txt")).unwrap(),
+            "must-not-be-deleted"
+        );
+        assert!(find_active_journals(ws).is_empty());
+    }
+
+    #[test]
+    fn malformed_journal_manifest_and_unsafe_paths_fail_explicitly() {
+        let dir = tempdir().unwrap();
+        let bad_dir = dir.path().join(".dex_journal_bad");
+        fs::create_dir_all(&bad_dir).unwrap();
+        fs::write(bad_dir.join(JOURNAL_MANIFEST), "WRONG_MAGIC\n").unwrap();
+        assert!(TransactionJournal::load(&bad_dir).is_err());
+
+        fs::write(
+            bad_dir.join(JOURNAL_MANIFEST),
+            "DRYEXEC_JOURNAL_V1\nSTATUS=BOGUS\n",
+        )
+        .unwrap();
+        assert!(TransactionJournal::load(&bad_dir).is_err());
+
+        assert!(hex_decode("abc").is_err());
+        assert!(hex_decode("zz").is_err());
+        let traversal_hex = hex_encode(b"../escape.txt");
+        assert!(decode_rel_path(&traversal_hex).is_err());
+        let abs_hex = hex_encode(b"/etc/passwd");
+        assert!(decode_rel_path(&abs_hex).is_err());
+    }
+
+    proptest! {
+        #[test]
+        fn safe_relative_paths_roundtrip_and_parent_traversal_is_rejected(
+            seg in "[a-z0-9_-]{1,12}"
+        ) {
+            let safe = format!("dir/{seg}.txt");
+            let encoded = hex_encode(safe.as_bytes());
+            let decoded = decode_rel_path(&encoded).unwrap();
+            prop_assert_eq!(decoded, PathBuf::from(safe));
+
+            let unsafe_rel = format!("{seg}/../{seg}");
+            prop_assert!(decode_rel_path(&hex_encode(unsafe_rel.as_bytes())).is_err());
+        }
     }
 }

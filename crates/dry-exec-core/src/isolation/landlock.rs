@@ -41,6 +41,7 @@ struct PathBeneathAttr {
 ///
 /// Returns `None` when Landlock is unavailable or disabled for the calling process.
 pub fn landlock_abi() -> Option<u8> {
+    // SAFETY: Querying Landlock ABI version ignores the attr pointer when `size == 0`.
     let ret = unsafe {
         libc::syscall(
             libc::SYS_landlock_create_ruleset,
@@ -49,7 +50,7 @@ pub fn landlock_abi() -> Option<u8> {
             LANDLOCK_CREATE_RULESET_VERSION,
         )
     };
-    if ret < 0 { None } else { Some(ret as u8) }
+    u8::try_from(ret).ok()
 }
 
 /// Whether the kernel supports the Landlock filesystem boundary.
@@ -115,6 +116,7 @@ fn add_path_rule(ruleset: &OwnedFd, path: &Path, access: u64) -> Result<(), Isol
         parent_fd: file.as_raw_fd(),
     };
 
+    // SAFETY: `attr` is initialized on the stack and lives across `SYS_landlock_add_rule`.
     let ret = unsafe {
         libc::syscall(
             libc::SYS_landlock_add_rule,
@@ -156,6 +158,7 @@ pub fn apply_write_containment(write_paths: &[&Path]) -> Result<(), IsolationErr
         handled_access_fs: access,
     };
 
+    // SAFETY: `attr` is a valid initialized `RulesetAttr` with matching size.
     let raw_fd = unsafe {
         libc::syscall(
             libc::SYS_landlock_create_ruleset,
@@ -170,7 +173,11 @@ pub fn apply_write_containment(write_paths: &[&Path]) -> Result<(), IsolationErr
             std::io::Error::last_os_error()
         )));
     }
-    let ruleset = unsafe { OwnedFd::from_raw_fd(raw_fd as i32) };
+    let fd_i32 = i32::try_from(raw_fd).map_err(|_| {
+        IsolationError::LandlockFailure(format!("Landlock returned out-of-range fd {raw_fd}"))
+    })?;
+    // SAFETY: `fd_i32` is a newly created valid ruleset fd owned by `ruleset`.
+    let ruleset = unsafe { OwnedFd::from_raw_fd(fd_i32) };
 
     for path in write_paths {
         if path.exists() {
@@ -178,6 +185,7 @@ pub fn apply_write_containment(write_paths: &[&Path]) -> Result<(), IsolationErr
         }
     }
 
+    // SAFETY: `PR_SET_NO_NEW_PRIVS` is required before `SYS_landlock_restrict_self`.
     let ret = unsafe { libc::prctl(libc::PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) };
     if ret != 0 {
         return Err(IsolationError::LandlockFailure(format!(
@@ -186,6 +194,7 @@ pub fn apply_write_containment(write_paths: &[&Path]) -> Result<(), IsolationErr
         )));
     }
 
+    // SAFETY: `ruleset` is an open, populated Landlock ruleset fd.
     let ret = unsafe { libc::syscall(libc::SYS_landlock_restrict_self, ruleset.as_raw_fd(), 0u32) };
     if ret != 0 {
         return Err(IsolationError::LandlockFailure(format!(

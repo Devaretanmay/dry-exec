@@ -509,13 +509,16 @@ where
         let child_fd = payload.child_sock.as_raw_fd();
         CHILD_SYNC_FD.store(child_fd, Ordering::Relaxed);
 
-        // Install SIGSYS signal handler for deterministic syscall interception
+        // Install SIGSYS signal handler for deterministic syscall interception.
         let sa = SigAction::new(
             SigHandler::SigAction(sigsys_handler),
             SaFlags::SA_SIGINFO | SaFlags::SA_NODEFER,
             SigSet::empty(),
         );
-        let _ = unsafe { sigaction(Signal::SIGSYS, &sa) };
+        // SAFETY: `sigsys_handler` is an async-signal-safe `extern "C"` handler using only atomic loads and `libc::write`/`_exit`.
+        if unsafe { sigaction(Signal::SIGSYS, &sa) }.is_err() {
+            unsafe { libc::_exit(4) }
+        }
 
         let rootless = payload.config.namespaces.contains(NamespaceFlags::USER);
 
@@ -535,7 +538,7 @@ where
             }
         }
 
-        // 1. Mount boundary setup
+        // Mount boundary setup
         if payload.config.namespaces.contains(NamespaceFlags::MOUNT) {
             if !rootless && set_mount_propagation_private().is_err() {
                 unsafe { libc::_exit(4) }
@@ -563,9 +566,8 @@ where
             }
         }
 
-        // 2. Enforce the write boundary at path resolution time. The mount namespace alone is
-        //    insufficient because a process retaining CAP_SYS_ADMIN can remount host mounts
-        //    writable inside its own namespace.
+        // Enforce write containment at path resolution time; mount namespaces alone allow a
+        // process retaining CAP_SYS_ADMIN to remount host paths writable inside its namespace.
         if payload.config.landlock {
             let mut write_paths: Vec<&std::path::Path> =
                 vec![payload.config.mount_config.tmpfs_path.as_path()];
@@ -595,9 +597,7 @@ where
             }
         }
 
-        // 3. Notify parent control plane: child ready for baseline reset. When a network boundary
-        //    is configured, the isolated network namespace binds the schema-driven mock listener
-        //    and forwards the descriptor, so outbound requests reach the transparent proxy.
+        // Signal parent control plane that mount/network namespaces are ready for baseline reset.
         let ready = match payload.config.network_boundary.as_ref() {
             Some(boundary) => prepare_network_boundary(boundary, child_fd).is_ok(),
             None => send_boundary_ready(child_fd, None).is_ok(),
@@ -606,24 +606,22 @@ where
             unsafe { libc::_exit(3) }
         }
 
-        // 4. Await parent acknowledgment (baseline clear completion)
+        // Wait for parent baseline synchronization acknowledgment.
         let mut ack_byte = [0u8; 1];
         let n = unsafe { libc::read(child_fd, ack_byte.as_mut_ptr() as *mut libc::c_void, 1) };
         if n <= 0 {
             unsafe { libc::_exit(1) }
         }
 
-        // 5. Attach Seccomp-BPF syscall interception boundary
         if let Err(_e) = payload.config.seccomp_filter.attach() {
             unsafe { libc::_exit(2) }
         }
 
-        // 6. Execute isolated state-mutation action
         if let Some(act) = payload.action.take() {
             let _ = act();
         }
 
-        // 7. Signal completion to parent, then hold the CoW address space open until released
+        // Notify parent of completion and hold CoW pages mapped until released.
         let done_byte: [u8; 1] = [BOUNDARY_DONE];
         let _ = unsafe { libc::write(child_fd, done_byte.as_ptr() as *const libc::c_void, 1) };
 
@@ -770,19 +768,27 @@ where
                     None,
                 ));
             }
-            let wait_ms = remaining.as_millis().min(250) as libc::c_int;
+            let wait_ms = i32::try_from(remaining.as_millis()).unwrap_or(i32::MAX);
             let mut pfd = libc::pollfd {
                 fd: parent_sock.as_raw_fd(),
                 events: libc::POLLIN | libc::POLLHUP,
                 revents: 0,
             };
+            // SAFETY: `pfd` references `parent_sock`'s open fd for the single poll wait.
             let poll_res = unsafe { libc::poll(&mut pfd, 1, wait_ms.max(1)) };
             if poll_res > 0 {
                 break;
             }
-            if poll_res < 0
-                && std::io::Error::last_os_error().kind() != std::io::ErrorKind::Interrupted
-            {
+            if poll_res == 0 {
+                terminate_child(pid);
+                return Ok((
+                    BoundaryExitStatus::TimedOut {
+                        timeout_ms: limit_ms,
+                    },
+                    None,
+                ));
+            }
+            if std::io::Error::last_os_error().kind() != std::io::ErrorKind::Interrupted {
                 break;
             }
         }

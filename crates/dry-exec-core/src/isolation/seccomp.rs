@@ -119,25 +119,21 @@ impl SeccompFilter {
     }
 
     /// Compile the rules into raw classic BPF (cBPF) instructions.
-    pub fn compile_bpf(&self) -> Vec<libc::sock_filter> {
-        // 1. Validate architecture: Load arch from struct seccomp_data (offset 4)
-        // 2. Load syscall number from struct seccomp_data (offset 0)
+    pub fn try_compile_bpf(&self) -> Result<Vec<libc::sock_filter>, IsolationError> {
+        // Load arch (offset 4) and syscall number (offset 0) from `struct seccomp_data`.
         let mut filter: Vec<libc::sock_filter> = vec![
-            // BPF_LD | BPF_W | BPF_ABS, k = offsetof(struct seccomp_data, arch)
             libc::sock_filter {
                 code: (libc::BPF_LD | libc::BPF_W | libc::BPF_ABS) as u16,
                 jt: 0,
                 jf: 0,
                 k: 4,
             },
-            // Jump to next instruction if arch matches CURRENT_AUDIT_ARCH, otherwise jump to kill
             libc::sock_filter {
                 code: (libc::BPF_JMP | libc::BPF_JEQ | libc::BPF_K) as u16,
                 jt: 1,
                 jf: 0,
                 k: CURRENT_AUDIT_ARCH,
             },
-            // Kill process on architecture mismatch
             libc::sock_filter {
                 code: (libc::BPF_RET | libc::BPF_K) as u16,
                 jt: 0,
@@ -152,15 +148,17 @@ impl SeccompFilter {
             },
         ];
 
-        // 3. Trap selected syscalls before evaluating the allow list. On a match the jump
-        //    falls through to the TRAP instruction; on a miss it skips over it so the rest of
-        //    the runtime surface stays reachable.
         for &syscall_nr in &self.trapped_syscalls {
+            let nr = u32::try_from(syscall_nr).map_err(|_| {
+                IsolationError::SeccompFailure(format!(
+                    "Invalid trapped syscall number {syscall_nr}"
+                ))
+            })?;
             filter.push(libc::sock_filter {
                 code: (libc::BPF_JMP | libc::BPF_JEQ | libc::BPF_K) as u16,
                 jt: 0,
                 jf: 1,
-                k: syscall_nr as u32,
+                k: nr,
             });
             filter.push(libc::sock_filter {
                 code: (libc::BPF_RET | libc::BPF_K) as u16,
@@ -170,19 +168,30 @@ impl SeccompFilter {
             });
         }
 
-        // 4. For each allowed syscall, compare and conditionally jump to ALLOW
         let n_rules = self.allowed_syscalls.len();
+        if n_rules > usize::from(u8::MAX) {
+            return Err(IsolationError::SeccompFailure(format!(
+                "Seccomp allowlist count ({n_rules}) exceeds BPF single-instruction jump ceiling (255)"
+            )));
+        }
         for (i, &syscall_nr) in self.allowed_syscalls.iter().enumerate() {
-            let jump_offset_to_allow = (n_rules - 1 - i + 1) as u8;
+            let nr = u32::try_from(syscall_nr).map_err(|_| {
+                IsolationError::SeccompFailure(format!(
+                    "Invalid allowed syscall number {syscall_nr}"
+                ))
+            })?;
+            let offset = n_rules - i;
+            let jump_offset_to_allow = u8::try_from(offset).map_err(|_| {
+                IsolationError::SeccompFailure("Seccomp jump offset overflow".to_string())
+            })?;
             filter.push(libc::sock_filter {
                 code: (libc::BPF_JMP | libc::BPF_JEQ | libc::BPF_K) as u16,
                 jt: jump_offset_to_allow,
                 jf: 0,
-                k: syscall_nr as u32,
+                k: nr,
             });
         }
 
-        // 5. Fallthrough: Default action (e.g. SECCOMP_RET_TRAP)
         filter.push(libc::sock_filter {
             code: (libc::BPF_RET | libc::BPF_K) as u16,
             jt: 0,
@@ -190,7 +199,6 @@ impl SeccompFilter {
             k: self.default_action.to_seccomp_ret(),
         });
 
-        // 6. Whitelisted target: SECCOMP_RET_ALLOW
         filter.push(libc::sock_filter {
             code: (libc::BPF_RET | libc::BPF_K) as u16,
             jt: 0,
@@ -198,12 +206,17 @@ impl SeccompFilter {
             k: libc::SECCOMP_RET_ALLOW,
         });
 
-        filter
+        Ok(filter)
     }
 
     /// Attach the compiled filter to the calling thread's kernel boundary.
     pub fn attach(&self) -> Result<(), IsolationError> {
-        // Enforce no new privileges prior to attaching filter
+        let bpf_program = self.try_compile_bpf()?;
+        let prog_len = u16::try_from(bpf_program.len()).map_err(|_| {
+            IsolationError::SeccompFailure("Compiled BPF program exceeds 65535 instructions".into())
+        })?;
+
+        // SAFETY: `PR_SET_NO_NEW_PRIVS` enables unprivileged `seccomp` filter installation.
         let ret = unsafe { libc::prctl(libc::PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) };
         if ret != 0 {
             return Err(IsolationError::SeccompFailure(format!(
@@ -212,12 +225,12 @@ impl SeccompFilter {
             )));
         }
 
-        let bpf_program = self.compile_bpf();
         let prog = libc::sock_fprog {
-            len: bpf_program.len() as u16,
+            len: prog_len,
             filter: bpf_program.as_ptr() as *mut libc::sock_filter,
         };
 
+        // SAFETY: `prog` points to `bpf_program` which stays alive and immutable across the syscall.
         let ret = unsafe {
             libc::syscall(
                 libc::SYS_seccomp,
@@ -245,7 +258,7 @@ mod tests {
     #[test]
     fn trapped_syscall_skips_trap_when_unmatched() {
         let filter = SeccompFilter::new(SyscallAction::Allow).trap(libc::SYS_socket);
-        let program = filter.compile_bpf();
+        let program = filter.try_compile_bpf().expect("compile bpf");
 
         // Architecture check (3) and syscall load (1) precede the trap rule.
         let trap_jump = &program[4];
@@ -257,5 +270,23 @@ mod tests {
         assert_eq!(trap_jump.jt, 0);
         assert_eq!(trap_jump.jf, 1);
         assert_eq!(program[5].k, libc::SECCOMP_RET_TRAP);
+    }
+
+    #[test]
+    fn excessive_allowlist_rules_return_error_instead_of_truncating_jump_offsets() {
+        let mut filter = SeccompFilter::new(SyscallAction::Errno(libc::EPERM));
+        for nr in 0..=i64::from(u8::MAX) {
+            filter = filter.allow(nr);
+        }
+        assert!(filter.try_compile_bpf().is_err());
+
+        let valid = SeccompFilter::new(SyscallAction::Errno(libc::EPERM))
+            .allow(libc::SYS_read)
+            .allow(libc::SYS_write);
+        let prog = valid.try_compile_bpf().expect("2 allowed syscalls compile");
+        // 3 arch check + 1 load + 2 JEQ rules + 1 default RET + 1 ALLOW RET = 8 instructions
+        assert_eq!(prog.len(), 8);
+        assert_eq!(prog[4].jt, 2);
+        assert_eq!(prog[5].jt, 1);
     }
 }

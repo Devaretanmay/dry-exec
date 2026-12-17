@@ -5,8 +5,8 @@
 
 /// Strategy boundary used by the hybrid decision layer.
 pub trait NeuralScoringStrategy {
-    /// Return calibrated high-risk probability in `[0.0, 1.0]`.
-    fn score(&self, task: &str, semantic_summary: &str) -> f32;
+    /// Return calibrated high-risk probability in `[0.0, 1.0]`, or `None` when inference fails.
+    fn score(&self, task: &str, semantic_summary: &str) -> Option<f32>;
 }
 
 #[cfg(feature = "laya")]
@@ -31,7 +31,7 @@ mod local {
     }
 
     impl NeuralScoringStrategy for LayaScorer {
-        fn score(&self, task: &str, semantic_summary: &str) -> f32 {
+        fn score(&self, task: &str, semantic_summary: &str) -> Option<f32> {
             let state = json!({ "task": task, "proposed_action": semantic_summary });
             let questions = json!({
                 "high_risk": {
@@ -45,20 +45,23 @@ mod local {
             });
 
             match self.agent.system_one(&state, &questions) {
-                Ok(prediction) => prediction
-                    .answer("high_risk")
-                    .and_then(|answer| answer.noul)
-                    .map(|noul| noul.clamp(0.0, 1.0))
-                    .map(|noul| noul as f32)
-                    .unwrap_or_else(|| {
-                        eprintln!("local System-One scorer returned no noul probability");
-                        0.0
-                    }),
+                Ok(prediction) => {
+                    let score = prediction
+                        .answer("high_risk")
+                        .and_then(|answer| answer.noul)
+                        .map(|noul| noul.clamp(0.0, 1.0) as f32);
+                    if score.is_none() {
+                        eprintln!(
+                            "local System-One scorer returned no noul probability; retaining deterministic score"
+                        );
+                    }
+                    score
+                }
                 Err(error) => {
                     eprintln!(
-                        "local System-One inference failed; deterministic score retained: {error}"
+                        "local System-One inference failed; retaining deterministic score: {error}"
                     );
-                    0.0
+                    None
                 }
             }
         }

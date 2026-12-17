@@ -2,11 +2,10 @@
 
 use crate::delta::StateDelta;
 
-/// Scalar summary of a state delta: the sole input the decision layer reads.
+/// Scalar summary of a state delta: the sole input [`super::evaluate`] reads.
 ///
-/// The summary is `Copy` and holds counts and totals only, so the scorer cannot reach the
-/// mutation vectors: the decision layer is O(1) in the size of the state by construction,
-/// and the projection itself reads only lengths.
+/// The summary is `Copy` and holds counts and totals only, so `evaluate()` is O(1) in the size
+/// of memory, filesystem, and network mutation vectors.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct DeltaSummary {
     /// Aggregate count of mutated bytes across memory, filesystem, and network.
@@ -35,7 +34,8 @@ pub struct DeltaSummary {
 }
 
 impl DeltaSummary {
-    /// Projects a state delta onto its scalar summary in O(1) time.
+    /// Projects a [`StateDelta`] onto its scalar summary (`O(1)` in memory pages and network calls;
+    /// counts persistent execution hook hazards across `fs_mutations`).
     pub fn from_state_delta(delta: &StateDelta) -> Self {
         let deferred_execution_hazards = delta
             .fs_mutations
@@ -83,5 +83,54 @@ impl Default for Environment {
             max_network_calls: 16,
             max_risk_threshold: 0.5,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::delta::{FsMutation, PageMutation};
+    use std::path::PathBuf;
+
+    #[test]
+    fn environment_defaults_and_delta_summary_projection() {
+        let env = Environment::default();
+        assert_eq!(env.max_mutated_bytes, 1_048_576);
+        assert_eq!(env.max_network_calls, 16);
+        assert!((env.max_risk_threshold - 0.5).abs() < f32::EPSILON);
+
+        let delta = StateDelta {
+            memory_mutations: vec![PageMutation {
+                page_index: 0,
+                page_address: 4096,
+                deltas: Vec::new(),
+            }],
+            fs_mutations: vec![
+                FsMutation::Created {
+                    path: PathBuf::from(".git/hooks/pre-commit"),
+                    mode: 0o755,
+                    size: 12,
+                },
+                FsMutation::Created {
+                    path: PathBuf::from("src/lib.rs"),
+                    mode: 0o644,
+                    size: 24,
+                },
+            ],
+            schema_breaches: 2,
+            total_bytes_mutated: 36,
+            duration_nanos: 123,
+            exit_code: 3,
+            ..Default::default()
+        };
+
+        let summary = DeltaSummary::from(&delta);
+        assert_eq!(summary.memory_pages_mutated, 1);
+        assert_eq!(summary.fs_mutations, 2);
+        assert_eq!(summary.deferred_execution_hazards, 1);
+        assert_eq!(summary.schema_breaches, 2);
+        assert_eq!(summary.total_bytes_mutated, 36);
+        assert_eq!(summary.duration_nanos, 123);
+        assert_eq!(summary.exit_code, 3);
     }
 }

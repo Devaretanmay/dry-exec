@@ -69,7 +69,25 @@ pub fn run_workspace_trial(config: &TrialConfig) -> Result<TrialHandle, TrialErr
         }
     };
 
-    let delta = execute_isolated_on_platform(config, &scratch_dir, &ephemeral_dir)?;
+    let mut baseline_hashes = HashMap::new();
+    let baseline_capture = if let Some(ref ws) = canonical_workspace {
+        let dir = TempDir::new().map_err(|e| {
+            TrialError::IsolationSetup(format!("Failed allocating baseline workspace dir: {e}"))
+        })?;
+        clone_directory(&scratch_dir, dir.path()).map_err(|e| {
+            TrialError::DeltaComputation(format!("Workspace baseline clone failed: {e}"))
+        })?;
+        Some((ws, dir))
+    } else {
+        None
+    };
+
+    let delta = execute_isolated_on_platform(
+        config,
+        &scratch_dir,
+        &ephemeral_dir,
+        baseline_capture.as_ref().map(|(_, d)| d.path()),
+    )?;
 
     if let Some(limit) = config.limits.max_workspace_bytes {
         let scratch_bytes = directory_byte_size(&scratch_dir).map_err(|e| {
@@ -82,16 +100,25 @@ pub fn run_workspace_trial(config: &TrialConfig) -> Result<TrialHandle, TrialErr
         }
     }
 
-    let mut baseline_hashes = HashMap::new();
-    if let Some(ref ws) = canonical_workspace {
+    // Hash baseline files from the frozen T=0 snapshot so concurrent mutations in `workspace_dir`
+    // during trial execution are always detected rather than masked.
+    if let Some((_ws, base_dir)) = baseline_capture {
         for mutation in &delta.fs_mutations {
             if let FsMutation::Deleted { path } = mutation {
-                let full = ws.join(path);
-                if fs::symlink_metadata(&full)
-                    .map(|m| m.file_type().is_file())
-                    .unwrap_or(false)
-                    && let Ok(digest) = sha256_file(&full)
-                {
+                let full = base_dir.path().join(path);
+                let meta = fs::symlink_metadata(&full).map_err(|e| {
+                    TrialError::DeltaComputation(format!(
+                        "Failed inspecting baseline deleted target {}: {e}",
+                        full.display()
+                    ))
+                })?;
+                if meta.file_type().is_file() {
+                    let digest = sha256_file(&full).map_err(|e| {
+                        TrialError::DeltaComputation(format!(
+                            "Failed hashing baseline deleted target {}: {e}",
+                            full.display()
+                        ))
+                    })?;
                     baseline_hashes.insert(path.clone(), digest);
                 }
             }
@@ -150,6 +177,7 @@ fn execute_isolated_on_platform(
     config: &TrialConfig,
     scratch_dir: &Path,
     ephemeral_dir: &Path,
+    existing_baseline: Option<&Path>,
 ) -> Result<StateDelta, TrialError> {
     use crate::isolation::{
         MacosCommandLimits, SeatbeltConfig, execute_macos_command_with_limits,
@@ -161,12 +189,19 @@ fn execute_isolated_on_platform(
     let ephemeral_canonical = validate_macos_writable_root(ephemeral_dir, true)
         .map_err(|e| TrialError::IsolationSetup(e.to_string()))?;
 
-    let baseline_dir = TempDir::new().map_err(|e| {
-        TrialError::IsolationSetup(format!("Failed creating baseline snapshot dir: {e}"))
-    })?;
-    clone_directory(&scratch_canonical, baseline_dir.path()).map_err(|e| {
-        TrialError::DeltaComputation(format!("Filesystem baseline snapshot failed: {e}"))
-    })?;
+    let owned_baseline;
+    let baseline_path = match existing_baseline {
+        Some(path) => path,
+        None => {
+            owned_baseline = TempDir::new().map_err(|e| {
+                TrialError::IsolationSetup(format!("Failed creating baseline snapshot dir: {e}"))
+            })?;
+            clone_directory(&scratch_canonical, owned_baseline.path()).map_err(|e| {
+                TrialError::DeltaComputation(format!("Filesystem baseline snapshot failed: {e}"))
+            })?;
+            owned_baseline.path()
+        }
+    };
 
     let mut coordinator = DeltaCoordinator::new();
     let proxy_port = if let Some(ref schema) = config.mock_endpoints {
@@ -230,7 +265,7 @@ fn execute_isolated_on_platform(
         BoundaryExitStatus::Exited(code) => {
             let mut delta = coordinator
                 .compute_macos_delta_with_limit(
-                    Some(baseline_dir.path()),
+                    Some(baseline_path),
                     Some(&scratch_canonical),
                     config.limits.max_capture_bytes,
                 )
@@ -249,35 +284,42 @@ fn execute_isolated_on_platform(
 fn read_bounded_and_unlink(
     file: &mut tempfile::NamedTempFile,
     cap: Option<usize>,
-) -> (Vec<u8>, bool) {
+) -> Result<(Vec<u8>, bool), TrialError> {
     use std::io::{Read, Seek, SeekFrom};
     let mut out = Vec::new();
     let mut truncated = false;
-    if file.as_file().seek(SeekFrom::Start(0)).is_ok() {
-        let mut buf = [0u8; 8192];
-        loop {
-            match file.as_file().read(&mut buf) {
-                Ok(0) | Err(_) => break,
-                Ok(n) => match cap {
-                    Some(limit) => {
-                        if out.len() < limit {
-                            let take = (limit - out.len()).min(n);
-                            out.extend_from_slice(&buf[..take]);
-                            if take < n {
-                                truncated = true;
-                                break;
-                            }
-                        } else {
+    file.as_file()
+        .seek(SeekFrom::Start(0))
+        .map_err(|e| TrialError::DeltaComputation(format!("Failed rewinding capture file: {e}")))?;
+    let mut buf = [0u8; 8192];
+    loop {
+        match file.as_file().read(&mut buf) {
+            Ok(0) => break,
+            Err(err) if err.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(err) => {
+                return Err(TrialError::DeltaComputation(format!(
+                    "Failed reading capture file: {err}"
+                )));
+            }
+            Ok(n) => match cap {
+                Some(limit) => {
+                    if out.len() < limit {
+                        let take = (limit - out.len()).min(n);
+                        out.extend_from_slice(&buf[..take]);
+                        if take < n {
                             truncated = true;
                             break;
                         }
+                    } else {
+                        truncated = true;
+                        break;
                     }
-                    None => out.extend_from_slice(&buf[..n]),
-                },
-            }
+                }
+                None => out.extend_from_slice(&buf[..n]),
+            },
         }
     }
-    (out, truncated)
+    Ok((out, truncated))
 }
 
 #[cfg(target_os = "linux")]
@@ -285,6 +327,7 @@ fn execute_isolated_on_platform(
     config: &TrialConfig,
     scratch_dir: &Path,
     ephemeral_dir: &Path,
+    existing_baseline: Option<&Path>,
 ) -> Result<StateDelta, TrialError> {
     use crate::delta::{AnonymousMemoryRegion, NetworkBoundary, TransparentProxy};
     use crate::isolation::{
@@ -293,6 +336,7 @@ fn execute_isolated_on_platform(
     };
     use std::io::Write;
     use std::os::unix::io::{AsRawFd, FromRawFd};
+    use std::os::unix::process::ExitStatusExt;
     use std::process::{Command, Stdio};
 
     if !landlock_supported() {
@@ -324,16 +368,23 @@ fn execute_isolated_on_platform(
         None
     };
 
-    let baseline_dir = TempDir::new().map_err(|e| {
-        TrialError::IsolationSetup(format!("Failed creating baseline snapshot dir: {e}"))
-    })?;
-    clone_directory(scratch_dir, baseline_dir.path()).map_err(|e| {
-        TrialError::DeltaComputation(format!("Workspace baseline clone failed: {e}"))
-    })?;
+    let owned_baseline;
+    let baseline_path = match existing_baseline {
+        Some(path) => path,
+        None => {
+            owned_baseline = TempDir::new().map_err(|e| {
+                TrialError::IsolationSetup(format!("Failed creating baseline snapshot dir: {e}"))
+            })?;
+            clone_directory(scratch_dir, owned_baseline.path()).map_err(|e| {
+                TrialError::DeltaComputation(format!("Workspace baseline clone failed: {e}"))
+            })?;
+            owned_baseline.path()
+        }
+    };
 
     let mut coordinator = DeltaCoordinator::new();
     coordinator
-        .snapshot_baseline(Some(baseline_dir.path()))
+        .snapshot_baseline(Some(baseline_path))
         .map_err(|e| TrialError::DeltaComputation(e.to_string()))?;
 
     let network_boundary = match config.mock_endpoints.as_ref() {
@@ -398,7 +449,7 @@ fn execute_isolated_on_platform(
                     .env("NO_PROXY", "");
             }
 
-            let exit_code = match cmd.spawn() {
+            let status_line = match cmd.spawn() {
                 Ok(mut child) => {
                     let out_pipe = child.stdout.take();
                     let err_pipe = child.stderr.take();
@@ -412,23 +463,36 @@ fn execute_isolated_on_platform(
                             drain_pipe_to_fd(p, stderr_fd, max_err_child);
                         }
                     });
-                    let status = child.wait().ok().and_then(|s| s.code()).unwrap_or(128);
+                    let line = match child.wait() {
+                        Ok(st) => {
+                            if let Some(code) = st.code() {
+                                format!("EXITED:{code}")
+                            } else if let Some(sig) = st.signal() {
+                                format!("SIGNALED:{sig}")
+                            } else {
+                                "EXITED:1".to_string()
+                            }
+                        }
+                        Err(_) => "EXITED:128".to_string(),
+                    };
                     let _ = t_out.join();
                     let _ = t_err.join();
-                    status
+                    line
                 }
                 Err(error) => {
+                    // SAFETY: `stderr_fd` is open and inherited from the parent's `NamedTempFile`.
                     unsafe {
                         let mut err = std::mem::ManuallyDrop::new(fs::File::from_raw_fd(stderr_fd));
                         let _ = writeln!(&mut *err, "failed to execute command: {error}");
                         let _ = err.flush();
                     }
-                    127
+                    "EXITED:127".to_string()
                 }
             };
+            // SAFETY: `status_fd` is open and inherited from the parent's `NamedTempFile`.
             unsafe {
                 let mut status_file = std::mem::ManuallyDrop::new(fs::File::from_raw_fd(status_fd));
-                let _ = write!(&mut *status_file, "{exit_code}");
+                let _ = write!(&mut *status_file, "{status_line}");
                 let _ = status_file.flush();
             }
         },
@@ -447,7 +511,6 @@ fn execute_isolated_on_platform(
     .map_err(|e| TrialError::IsolationSetup(format!("Execution boundary error: {e}")))?;
 
     let (status, inspected) = boundary_res;
-    drop(baseline_dir);
 
     match status {
         BoundaryExitStatus::TimedOut { timeout_ms } => Err(TrialError::Timeout { timeout_ms }),
@@ -474,19 +537,32 @@ fn execute_isolated_on_platform(
                 .map_err(|e| TrialError::DeltaComputation(e.to_string()))?;
 
             let (stdout, stdout_truncated) =
-                read_bounded_and_unlink(&mut stdout_capture, config.limits.max_stdout_bytes);
+                read_bounded_and_unlink(&mut stdout_capture, config.limits.max_stdout_bytes)?;
             let (stderr, stderr_truncated) =
-                read_bounded_and_unlink(&mut stderr_capture, config.limits.max_stderr_bytes);
-            let (status_raw, _) = read_bounded_and_unlink(&mut status_capture, Some(64));
+                read_bounded_and_unlink(&mut stderr_capture, config.limits.max_stderr_bytes)?;
+            let (status_raw, _) = read_bounded_and_unlink(&mut status_capture, Some(64))?;
+            let status_text = String::from_utf8_lossy(&status_raw);
+            let trimmed = status_text.trim();
+            if let Some(sig_str) = trimmed.strip_prefix("SIGNALED:") {
+                let sig = sig_str.parse::<i32>().unwrap_or(libc::SIGKILL);
+                return Err(TrialError::IsolationSetup(format!(
+                    "Sandboxed command terminated by signal {sig}"
+                )));
+            }
+            let exit_code = trimmed
+                .strip_prefix("EXITED:")
+                .and_then(|s| s.parse::<i32>().ok())
+                .ok_or_else(|| {
+                    TrialError::IsolationSetup(format!(
+                        "Unexpected command exit channel payload: {trimmed:?}"
+                    ))
+                })?;
 
             delta.stdout = stdout;
             delta.stderr = stderr;
             delta.stdout_truncated = stdout_truncated;
             delta.stderr_truncated = stderr_truncated;
-            delta.exit_code = String::from_utf8_lossy(&status_raw)
-                .trim()
-                .parse()
-                .unwrap_or(127);
+            delta.exit_code = exit_code;
             Ok(delta)
         }
     }
@@ -497,12 +573,15 @@ fn drain_pipe_to_fd(mut reader: impl std::io::Read, target_fd: i32, cap: Option<
     use std::io::Write;
     use std::os::unix::io::FromRawFd;
 
+    // SAFETY: `target_fd` is open and inherited from the parent's `NamedTempFile`.
     let mut sink = unsafe { std::mem::ManuallyDrop::new(fs::File::from_raw_fd(target_fd)) };
     let mut written = 0usize;
     let mut buf = [0u8; 8192];
     loop {
         match reader.read(&mut buf) {
-            Ok(0) | Err(_) => break,
+            Ok(0) => break,
+            Err(err) if err.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(_) => break,
             Ok(n) => {
                 if let Some(limit) = cap {
                     // Store up to limit + 1 bytes so parent cleanly detects truncation.

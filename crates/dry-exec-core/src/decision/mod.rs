@@ -19,8 +19,14 @@ pub use primitives::{Choice, DecisionReceipt, Noul, Score};
 /// Calibrated weighting of the mutation-volume term of the risk score.
 const BYTE_TERM_WEIGHT: f32 = 0.5;
 
-/// Calibrated weighting of the intercepted-call term of the risk score.
+/// Weighting of the network-call term in the deterministic risk score.
 const NETWORK_TERM_WEIGHT: f32 = 0.5;
+
+/// Deterministic contribution when blending with a local neural score.
+const DETERMINISTIC_BLEND_WEIGHT: f32 = 0.4;
+
+/// Local neural contribution when blending an allowed action's risk score.
+const NEURAL_BLEND_WEIGHT: f32 = 0.6;
 
 /// Unsaturated ratio of an observed count against a calibrated ceiling.
 ///
@@ -33,12 +39,13 @@ fn ratio(observed: usize, ceiling: usize) -> f32 {
     observed as f32 / ceiling as f32
 }
 
-/// Computes the System-One decision receipt from the state delta summary and environment rules.
+/// Computes the deterministic decision receipt from the state delta summary and environment rules.
 ///
-/// The risk score is the calibrated weighted ratio of the mutation volume and the intercepted
-/// call count against their ceilings. Routing is categorical first: a breached mutation ceiling
-/// yields [`Choice::Violated`], a refused route yields [`Choice::Blocked`], and only an
-/// [`Choice::Allowed`] delta is additionally routed by [`Environment::max_risk_threshold`].
+/// The risk score is the calibrated weighted ratio of mutated bytes and intercepted network calls
+/// against their ceilings. Routing is categorical first: deferred execution hazards or breached
+/// ceilings yield [`Choice::Violated`], nonzero exit status or refused routes yield
+/// [`Choice::Blocked`], and only [`Choice::Allowed`] deltas are additionally gated by
+/// [`Environment::max_risk_threshold`].
 pub fn evaluate(summary: &DeltaSummary, environment: &Environment) -> DecisionReceipt {
     let bytes_ratio = ratio(summary.total_bytes_mutated, environment.max_mutated_bytes);
     let network_ratio = ratio(summary.network_calls, environment.max_network_calls);
@@ -123,8 +130,15 @@ pub fn evaluate_with_neural(
         return deterministic;
     };
 
-    let neural_risk = Score::new(scorer.score(task, semantic_summary));
-    let risk_score = Score::new(deterministic.risk_score.value() * 0.4 + neural_risk.value() * 0.6);
+    let Some(raw_neural) = scorer.score(task, semantic_summary) else {
+        return deterministic;
+    };
+
+    let neural_risk = Score::new(raw_neural);
+    let risk_score = Score::new(
+        deterministic.risk_score.value() * DETERMINISTIC_BLEND_WEIGHT
+            + neural_risk.value() * NEURAL_BLEND_WEIGHT,
+    );
     let noul_trigger = if risk_score.value() <= environment.max_risk_threshold {
         Noul::AutoCommit
     } else {
@@ -153,34 +167,32 @@ pub fn evaluate_with_neural(
 
 #[cfg(test)]
 mod tests {
-    #[test]
-    fn failed_commands_never_route_to_auto_commit() {
-        let delta = crate::delta::StateDelta {
-            exit_code: 7,
-            ..Default::default()
-        };
-        let receipt = super::evaluate(
-            &super::DeltaSummary::from(&delta),
-            &super::Environment::default(),
-        );
-        assert_eq!(receipt.choice, super::Choice::Blocked);
-        assert_eq!(receipt.noul_trigger, super::Noul::Escalate);
-    }
     use super::*;
     use crate::delta::{PageMutation, StateDelta};
     use std::cell::Cell;
     use std::time::{Duration, Instant};
 
     struct FixedScorer {
-        value: f32,
+        value: Option<f32>,
         calls: Cell<usize>,
     }
 
     impl NeuralScoringStrategy for FixedScorer {
-        fn score(&self, _task: &str, _semantic_summary: &str) -> f32 {
+        fn score(&self, _task: &str, _semantic_summary: &str) -> Option<f32> {
             self.calls.set(self.calls.get() + 1);
             self.value
         }
+    }
+
+    #[test]
+    fn failed_commands_never_route_to_auto_commit() {
+        let delta = StateDelta {
+            exit_code: 7,
+            ..Default::default()
+        };
+        let receipt = evaluate(&DeltaSummary::from(&delta), &Environment::default());
+        assert_eq!(receipt.choice, Choice::Blocked);
+        assert_eq!(receipt.noul_trigger, Noul::Escalate);
     }
 
     /// Page count whose 4KB granularity accounts for roughly 100MB of mutation volume.
@@ -349,7 +361,7 @@ mod tests {
     #[test]
     fn test_hybrid_path_short_circuits_deterministic_refusal() {
         let scorer = FixedScorer {
-            value: 1.0,
+            value: Some(1.0),
             calls: Cell::new(0),
         };
         let receipt = evaluate_with_neural(
@@ -370,7 +382,7 @@ mod tests {
     #[test]
     fn test_hybrid_path_blends_deterministic_and_local_scores() {
         let scorer = FixedScorer {
-            value: 1.0,
+            value: Some(1.0),
             calls: Cell::new(0),
         };
         let receipt = evaluate_with_neural(
@@ -384,6 +396,27 @@ mod tests {
         assert_eq!(receipt.choice, Choice::Allowed);
         assert_eq!(receipt.noul_trigger, Noul::Escalate);
         assert!((receipt.risk_score.value() - 0.6).abs() < f32::EPSILON);
+        assert_eq!(scorer.calls.get(), 1);
+    }
+
+    #[test]
+    fn test_hybrid_path_retains_deterministic_score_when_scorer_returns_none() {
+        let scorer = FixedScorer {
+            value: None,
+            calls: Cell::new(0),
+        };
+        let summary = DeltaSummary {
+            network_calls: 16,
+            ..Default::default()
+        };
+        let env = Environment {
+            max_risk_threshold: 0.4,
+            ..Default::default()
+        };
+        let receipt = evaluate_with_neural(&summary, &env, Some(&scorer), "t", "s");
+        assert_eq!(receipt.choice, Choice::Allowed);
+        assert_eq!(receipt.noul_trigger, Noul::Escalate);
+        assert!((receipt.risk_score.value() - 0.5).abs() < f32::EPSILON);
         assert_eq!(scorer.calls.get(), 1);
     }
 
