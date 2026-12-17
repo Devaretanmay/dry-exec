@@ -46,6 +46,6 @@ asyncio.run(run_trial())
 
 1. **Kernel isolation**: On Linux, the migration runs inside private mount, PID, and network namespaces. On macOS, it executes behind an Apple Seatbelt sandbox with APFS copy-on-write `clonefile` tracking.
 2. **Deterministic receipt**: You get an exact list of modified inodes, exit code, captured stdout/stderr, and risk evaluation.
-3. **Rollback-free verification**: If the migration crashes, attempts unauthorized network calls, or writes outside `/tmp/dry_exec_ephemeral`, the trial is aborted cleanly without modifying your durable database or host filesystem.
+3. **Rollback-free verification**: If the migration crashes, attempts unauthorized network calls, or writes outside `/tmp/dry_exec_ephemeral`, the trial is discarded cleanly without modifying your durable database or host filesystem. When targeting a project directory, wrap the migration in `async with client.trial(env, action, workspace_dir="./db")` and call `await trial.commit()` only after inspecting `delta`.
 
 > **Good to know**: While `dry-exec` isolates process execution and tracks state mutations, it works best alongside transactional DDL, automated schema linters, and reliable database backups.

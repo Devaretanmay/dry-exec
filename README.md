@@ -8,8 +8,8 @@ Explore state mutations without consequences. Commit only what you approve.
 
 [![PyPI](https://img.shields.io/pypi/v/dry-exec.svg)](https://pypi.org/project/dry-exec/)
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
-[![Rust](https://img.shields.io/badge/Rust-1.85+-orange.svg)](https://www.rust-lang.org/)
-[![Python](https://img.shields.io/badge/Python-3.10+-blue.svg)](https://www.python.org/)
+[![Rust](https://img.shields.io/badge/Rust-1.88+-orange.svg)](https://www.rust-lang.org/)
+[![Python](https://img.shields.io/badge/Python-3.11+-blue.svg)](https://www.python.org/)
 [![Platform](https://img.shields.io/badge/Platform-Linux%20%7C%20macOS-green.svg)](#architecture-dual-backend-engine)
 [![CI](https://github.com/Devaretanmay/dry-exec/actions/workflows/ci.yml/badge.svg)](https://github.com/Devaretanmay/dry-exec/actions/workflows/ci.yml)
 
@@ -42,7 +42,7 @@ The mental model: **`git diff` for runtime execution.**
 | Deferred execution escapes (.git/hooks, shell rc, .pth) | Categorical violation routing via deferred execution scanner |
 | Real secret exfiltration during execution | Phantom token masking across stdout, stderr, network, and receipts |
 | Uncontrolled tool side-effects | Zero-dependency MCP sandbox wrapper (`@sandboxed_mcp_tool`) |
-| Unclean state recovery on failure | Atomic `Trial` primitive with rollback by default |
+| Unclean state recovery on failure | Journaled `Trial` lifecycle with recovery and rollback by default |
 
 ---
 
@@ -154,9 +154,9 @@ working directory.
 
 <br>
 
-### 4. Atomic Trials: commit or rollback
+### 4. Journaled Trials: commit or rollback
 
-Test modifications against a target workspace directory. If approved, each file is replaced atomically and an in-process journal restores prior contents if application fails. A multi-file commit is not a crash-safe filesystem transaction. Keep the workspace free of concurrent writers during commit. Otherwise, the scratch workspace is discarded:
+Test modifications against a target workspace directory. If approved, a persistent transaction journal tracks backups and commits changes with recovery if an error interrupts application. A multi-file commit is not a single filesystem-atomic transaction across the entire tree; keep the workspace free of concurrent writers during commit. Otherwise, the scratch workspace is discarded:
 
 ```python
 import asyncio
@@ -175,7 +175,7 @@ async def main():
     async with client.trial(env, action, workspace_dir="./my_project") as trial:
         print(f"Decision: {trial.decision.choice}, Hazards: {trial.delta.deferred_execution_hazards}")
         if trial.decision.choice == Choice.ALLOWED:
-            await trial.commit()  # Atomically applies mutations to ./my_project
+            await trial.commit()  # Applies journaled mutations to ./my_project
         # If uncommitted upon context exit, trial automatically rolls back
 
 asyncio.run(main())

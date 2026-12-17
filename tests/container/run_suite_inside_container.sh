@@ -2,9 +2,9 @@
 set -euo pipefail
 
 echo "================================================================="
-echo " Phase 1: Running Rust Core Integration Tests (Loop 1 & Loop 2)..."
+echo " Phase 1: Running Rust Core Integration Tests..."
 echo "================================================================="
-cargo test --test loop1_loop2_tests -- --nocapture
+cargo test --workspace -- --nocapture
 
 echo "================================================================="
 echo " Phase 2: Building Python SDK & PyO3 FFI Extension (Loop 3)..."

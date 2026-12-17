@@ -22,8 +22,9 @@ To keep engineering precision high and avoid ambiguous abstractions, all code, d
 - **Operating system**:
   - **macOS**: 11.0+ with Apple Silicon or Intel (runs natively with Seatbelt and APFS).
   - **Linux**: Landlock ABI 3 or newer, namespaces, and soft-dirty pagemap (`/proc/[pid]/pagemap`).
-- **Rust toolchain**: 1.85+ (`cargo`, `rustfmt`, and `clippy`), as required by the locked dependencies.
-- **Python**: 3.10+ with `venv`, `pip`, and `maturin`.
+- **Rust toolchain**: 1.88+ (`cargo`, `rustfmt`, `clippy`, Edition 2024), as required by the workspace manifests.
+- **Python**: 3.11+ with `venv`, `pip`, and `maturin` (`>=1.8`).
+- **C/C++ verification** (optional): `cc`, `c++`, and `cbindgen` for `./scripts/test-c.sh` and header consistency checks.
 - **Docker** (optional): For running the Linux containerized verification matrix across platforms.
 
 ### Local workflow
@@ -44,7 +45,7 @@ To keep engineering precision high and avoid ambiguous abstractions, all code, d
    ./scripts/build.sh
    ```
 
-4. Run the verification test suite:
+4. Run the verification test suites (Rust, Python, and C99/C++17 `libdryexec`):
    ```bash
    ./scripts/test.sh
    ```

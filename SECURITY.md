@@ -30,7 +30,7 @@ Relevant escape classes include kernel vulnerabilities, namespace configuration 
 
 ### Network leakage
 
-Registered HTTP routes return deterministic responses through the local proxy. Unregistered routes are recorded as schema breaches. HTTPS `CONNECT` is terminated with an ephemeral per-host certificate; clients must use an isolated trust policy, and the E2E client disables verification because the mock certificate is not a public trust root.
+Registered HTTP routes return deterministic responses through the local proxy. Unregistered routes are recorded as schema breaches. HTTPS `CONNECT` is terminated with an ephemeral per-host certificate; clients must use an isolated TLS trust configuration, and the E2E client disables verification because the mock certificate is not a public trust root.
 
 ### Optional local decision model
 
@@ -64,6 +64,6 @@ deterministic decision path; neural output never overrides a deterministic refus
 
 If you identify an escape vector, namespace leak, or memory-boundary defect:
 1. **Do not open a public GitHub issue.**
-2. Email full reproduction details, kernel version, and PoC script to `security@dry-exec.org`.
+2. Report full reproduction details, kernel version, and PoC script privately via [GitHub Security Advisories](https://github.com/Devaretanmay/dry-exec/security/advisories/new).
 3. Allow up to 48 hours for an initial triage and confirmation from the core maintainers.
 4. Coordinated disclosure will occur following the release of a verified patch.
