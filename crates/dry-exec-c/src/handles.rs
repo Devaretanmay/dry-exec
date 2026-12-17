@@ -1,14 +1,13 @@
 //! Opaque trial handle lifecycle management and C ABI entrypoints.
 
 use crate::error::{
-    clear_error_out, path_to_cstring_opt, sanitize_cstring, write_error_out, DryexecError,
-    DryexecStatus,
+    DryexecError, DryexecStatus, clear_error_out, path_to_cstring_opt, sanitize_cstring,
+    write_error_out,
 };
 use crate::options::parse_trial_options;
 use dry_exec_core::delta::{FsCaptureInfo, FsMutation, InterceptedRequest};
 use dry_exec_core::trial::{
-    recover_workspace_journals, run_workspace_trial, CommitAuthorization, TrialError, TrialHandle,
-    TrialState,
+    CommitAuthorization, TrialHandle, TrialState, recover_workspace_journals, run_workspace_trial,
 };
 use std::ffi::{CStr, CString};
 use std::os::raw::c_char;
@@ -225,7 +224,7 @@ impl DryexecTrial {
 ///
 /// On `DryexecStatus::Ok`, writes a heap-allocated handle to `*out_trial`; release it with
 /// `dryexec_trial_free`. Original `workspace_dir` remains untouched until `dryexec_trial_commit`.
-#[no_mangle]
+#[unsafe(no_mangle)]
 pub extern "C" fn dryexec_trial_run(
     opts: *const crate::options::DryexecTrialOptions,
     out_trial: *mut *mut DryexecTrial,
@@ -262,7 +261,7 @@ pub extern "C" fn dryexec_trial_run(
             }
             Err(err) => {
                 let c_err = DryexecError::from_trial_error(err);
-                let code = c_err.code_value();
+                let code = crate::error::dryexec_error_code(&c_err as *const DryexecError);
                 write_error_out(out_err, c_err);
                 code
             }
@@ -284,18 +283,8 @@ pub extern "C" fn dryexec_trial_run(
     }
 }
 
-impl DryexecError {
-    fn code_value(&self) -> DryexecStatus {
-        dryexec_error_code_ref(self)
-    }
-}
-
-fn dryexec_error_code_ref(err: &DryexecError) -> DryexecStatus {
-    crate::error::dryexec_error_code(err as *const DryexecError)
-}
-
 /// Commit staged workspace changes using journaled recovery semantics and authorization checks.
-#[no_mangle]
+#[unsafe(no_mangle)]
 pub extern "C" fn dryexec_trial_commit(
     trial: *mut DryexecTrial,
     authorization: DryexecCommitAuthorization,
@@ -315,7 +304,7 @@ pub extern "C" fn dryexec_trial_commit(
             Ok(()) => DryexecStatus::Ok,
             Err(err) => {
                 let c_err = DryexecError::from_trial_error(err);
-                let code = c_err.code_value();
+                let code = crate::error::dryexec_error_code(&c_err as *const DryexecError);
                 write_error_out(out_err, c_err);
                 code
             }
@@ -338,7 +327,7 @@ pub extern "C" fn dryexec_trial_commit(
 }
 
 /// Discard trial scratch changes without mutating `workspace_dir`.
-#[no_mangle]
+#[unsafe(no_mangle)]
 pub extern "C" fn dryexec_trial_rollback(
     trial: *mut DryexecTrial,
     out_err: *mut *mut DryexecError,
@@ -357,7 +346,7 @@ pub extern "C" fn dryexec_trial_rollback(
             Ok(()) => DryexecStatus::Ok,
             Err(err) => {
                 let c_err = DryexecError::from_trial_error(err);
-                let code = c_err.code_value();
+                let code = crate::error::dryexec_error_code(&c_err as *const DryexecError);
                 write_error_out(out_err, c_err);
                 code
             }
@@ -380,7 +369,7 @@ pub extern "C" fn dryexec_trial_rollback(
 }
 
 /// Return current trial lifecycle state, or `DryexecTrialState::Failed` if `trial == NULL`.
-#[no_mangle]
+#[unsafe(no_mangle)]
 pub extern "C" fn dryexec_trial_state(trial: *const DryexecTrial) -> DryexecTrialState {
     if trial.is_null() {
         return DryexecTrialState::Failed;
@@ -391,7 +380,7 @@ pub extern "C" fn dryexec_trial_state(trial: *const DryexecTrial) -> DryexecTria
 
 /// Write a newly allocated recovery journal path string if `state == RecoveryNeeded`, else NULL.
 /// Note: returns NULL cleanly when no journal exists. Free with `dryexec_string_free`.
-#[no_mangle]
+#[unsafe(no_mangle)]
 pub extern "C" fn dryexec_trial_recovery_journal_path(trial: *const DryexecTrial) -> *mut c_char {
     if trial.is_null() {
         return std::ptr::null_mut();
@@ -405,7 +394,7 @@ pub extern "C" fn dryexec_trial_recovery_journal_path(trial: *const DryexecTrial
 }
 
 /// Free a string returned by `dryexec_*` string-allocating helpers. NULL is a no-op.
-#[no_mangle]
+#[unsafe(no_mangle)]
 pub extern "C" fn dryexec_string_free(s: *mut c_char) {
     if !s.is_null() {
         unsafe {
@@ -417,7 +406,7 @@ pub extern "C" fn dryexec_string_free(s: *mut c_char) {
 /// Recover any interrupted commit journals left inside `workspace_dir`.
 ///
 /// Sets `*out_recovered_count` (when non-NULL) to the number of recovered journals.
-#[no_mangle]
+#[unsafe(no_mangle)]
 pub extern "C" fn dryexec_recover_workspace_journals(
     workspace_dir: *const c_char,
     out_recovered_count: *mut usize,
@@ -491,7 +480,7 @@ pub extern "C" fn dryexec_recover_workspace_journals(
 ///
 /// Any `PendingReview` scratch directory is discarded automatically. Preserved journals for
 /// `RecoveryNeeded` trials remain on disk.
-#[no_mangle]
+#[unsafe(no_mangle)]
 pub extern "C" fn dryexec_trial_free(trial: *mut DryexecTrial) {
     if !trial.is_null() {
         let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| unsafe {
@@ -499,8 +488,3 @@ pub extern "C" fn dryexec_trial_free(trial: *mut DryexecTrial) {
         }));
     }
 }
-
-/// Force-simulate an incomplete journal recovery test hook? Wait: intentionally omitted from C API;
-/// fault injection remains pure Rust in `dry-exec-core`.
-#[allow(dead_code)]
-fn _assert_error_variant_coverage(_e: TrialError) {}

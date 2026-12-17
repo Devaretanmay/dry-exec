@@ -1,8 +1,8 @@
 [package]
 name = "dry-exec-core"
 version = "0.1.0"
-edition = "2021"
-rust-version = "1.85"
+edition = "2024"
+rust-version = "1.88"
 license = "MIT"
 repository = "https://github.com/Devaretanmay/dry-exec"
 authors = ["dry-exec systems engineering"]
@@ -14,18 +14,18 @@ laya = ["dep:anyhow", "dep:laya-rs", "dep:serde_json"]
 
 [dependencies]
 libc = "0.2"
-nix = { version = "0.29", features = ["process", "sched", "signal", "mman", "fs", "user", "mount"] }
-bitflags = "2.6"
+nix = { version = "0.32", features = ["process", "sched", "signal", "mman", "fs", "user", "mount"] }
+bitflags = "2.13"
 thiserror = "2.0"
-tempfile = "3.10"
-rcgen = { version = "0.13", default-features = false, features = ["ring"] }
+tempfile = "3.27"
+rcgen = { version = "0.14", default-features = false, features = ["ring"] }
 rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
 laya-rs = { version = "0.1", default-features = false, optional = true }
 anyhow = { version = "1", optional = true }
 serde_json = { version = "1", optional = true }
 
 [dev-dependencies]
-criterion = { version = "0.5", features = ["html_reports"] }
+criterion = { version = "0.8", features = ["html_reports"] }
 
 [[bench]]
 name = "delta_bench"

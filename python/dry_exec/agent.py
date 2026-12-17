@@ -2,8 +2,11 @@
 
 import json
 import os
-from typing import Any, Callable, Dict, List, Optional
+from collections.abc import Callable
+from typing import Any
+
 from pydantic import ValidationError
+
 from dry_exec.client import DryExecClient
 from dry_exec.decision import enforce_escalation
 from dry_exec.exceptions import (
@@ -24,9 +27,9 @@ class AgentExecutionResult:
         task: str,
         success: bool,
         trials_conducted: int,
-        final_delta: Optional[StateDelta] = None,
+        final_delta: StateDelta | None = None,
         committed: bool = False,
-        error_history: Optional[List[str]] = None,
+        error_history: list[str] | None = None,
         routing_decision: str = "none",
     ):
         self.task = task
@@ -49,14 +52,14 @@ class Agent:
 
     def __init__(
         self,
-        task: Optional[str] = None,
-        llm: Optional[Any] = None,
-        llm_caller: Optional[Any] = None,
-        environment: Optional[Environment] = None,
-        client: Optional[DryExecClient] = None,
-        logger: Optional[Any] = None,
+        task: str | None = None,
+        llm: Any | None = None,
+        llm_caller: Any | None = None,
+        environment: Environment | None = None,
+        client: DryExecClient | None = None,
+        logger: Any | None = None,
         max_retries: int = 3,
-        workspace_dir: Optional[str] = None,
+        workspace_dir: str | None = None,
     ):
         self.task = task
         self.environment = environment or Environment(
@@ -70,7 +73,7 @@ class Agent:
         self.workspace_dir = workspace_dir
         self.llm = llm or llm_caller or self._resolve_default_llm()
 
-    def _resolve_default_llm(self) -> Callable[[str, List[Dict[str, str]]], str]:
+    def _resolve_default_llm(self) -> Callable[[str, list[dict[str, str]]], str]:
         """Resolves OpenAI SDK caller if configured, or deterministic CI caller."""
         api_key = os.environ.get("OPENAI_API_KEY")
         if api_key:
@@ -78,10 +81,11 @@ class Agent:
                 import openai  # type: ignore[import-not-found]
 
                 client = openai.OpenAI(api_key=api_key)
+                model = os.environ.get("DRY_EXEC_OPENAI_MODEL", "gpt-4.1-mini")
 
-                def _openai_caller(task: str, history: List[Dict[str, str]]) -> str:
+                def _openai_caller(task: str, history: list[dict[str, str]]) -> str:
                     resp = client.chat.completions.create(
-                        model="gpt-4o-mini",
+                        model=model,
                         messages=history,
                         temperature=0.0,
                     )
@@ -94,7 +98,7 @@ class Agent:
 
     async def run(
         self,
-        task: Optional[str] = None,
+        task: str | None = None,
         auto_commit: bool = True,
         force: bool = False,
     ) -> AgentExecutionResult:
@@ -109,8 +113,8 @@ class Agent:
                 "Task must be specified either at initialization or in run()."
             )
 
-        conversation_history: List[Dict[str, str]] = []
-        error_history: List[str] = []
+        conversation_history: list[dict[str, str]] = []
+        error_history: list[str] = []
 
         allowed_desc = (
             "any"
@@ -257,7 +261,7 @@ class Agent:
             error_history=error_history,
         )
 
-    def _default_mock_llm(self, task: str, history: List[Dict[str, str]]) -> str:
+    def _default_mock_llm(self, task: str, history: list[dict[str, str]]) -> str:
         """Deterministic fallback LLM generator demonstrating proposal and self-correction."""
         last_message = history[-1]["content"] if history else ""
         allowed = (

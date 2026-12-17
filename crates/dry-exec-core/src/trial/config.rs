@@ -1,7 +1,7 @@
 //! Configuration types and capability checks for isolated workspace trials.
 
 use crate::decision::environment::Environment as DecisionEnvironment;
-use crate::delta::{NetworkMockSchema, MAX_DIFF_CAPTURE_BYTES};
+use crate::delta::{MAX_DIFF_CAPTURE_BYTES, NetworkMockSchema};
 use std::path::PathBuf;
 
 /// Preserved System-One calibrated auto-commit risk threshold.

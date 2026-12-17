@@ -1,8 +1,8 @@
 [package]
 name = "dry-exec-c"
 version = "0.1.0"
-edition = "2021"
-rust-version = "1.85"
+edition = "2024"
+rust-version = "1.88"
 license = "MIT"
 repository = "https://github.com/Devaretanmay/dry-exec"
 authors = ["dry-exec systems engineering"]
@@ -17,7 +17,7 @@ dry-exec-core = { path = "../dry-exec-core" }
 libc = "0.2"
 
 [dev-dependencies]
-tempfile = "3.10"
+tempfile = "3.27"
 
 [lints]
 workspace = true

@@ -1,9 +1,10 @@
 """Type stub for the compiled Rust PyO3 extension module."""
 
-from typing import Any, Dict, List, Optional, Sequence, Tuple
+from collections.abc import Sequence
+from typing import Any
 
-MockEndpointTuple = Tuple[str, str, int, Dict[str, str], bytes, int, int]
-LegacyMockEndpointTuple = Tuple[str, str, int, Dict[str, str], bytes]
+MockEndpointTuple = tuple[str, str, int, dict[str, str], bytes, int, int]
+LegacyMockEndpointTuple = tuple[str, str, int, dict[str, str], bytes]
 
 class IsolationSetupError(Exception): ...
 
@@ -30,28 +31,24 @@ def execute_isolated_action(
     memory_size: int,
     tmpfs_path: str,
     trigger_blocked_syscall: bool,
-    mock_endpoints: Optional[
-        Sequence[MockEndpointTuple | LegacyMockEndpointTuple]
-    ] = None,
-    request_to_trigger: Optional[Tuple[str, str, str]] = None,
-    decision_thresholds: Optional[Tuple[int, int, float]] = None,
-    command: Optional[List[str]] = None,
-    allowed_targets: Optional[List[str]] = None,
-    workspace_root: Optional[str] = None,
+    mock_endpoints: Sequence[MockEndpointTuple | LegacyMockEndpointTuple] | None = None,
+    request_to_trigger: tuple[str, str, str] | None = None,
+    decision_thresholds: tuple[int, int, float] | None = None,
+    command: list[str] | None = None,
+    allowed_targets: list[str] | None = None,
+    workspace_root: str | None = None,
     rootless: bool = False,
-) -> Dict[str, Any]: ...
+) -> dict[str, Any]: ...
 def run_native_trial(
     action_json: str,
     memory_size: int,
-    mock_endpoints: Optional[
-        Sequence[MockEndpointTuple | LegacyMockEndpointTuple]
-    ] = None,
-    decision_thresholds: Optional[Tuple[int, int, float]] = None,
-    command: Optional[List[str]] = None,
-    allowed_targets: Optional[List[str]] = None,
-    workspace_dir: Optional[str] = None,
+    mock_endpoints: Sequence[MockEndpointTuple | LegacyMockEndpointTuple] | None = None,
+    decision_thresholds: tuple[int, int, float] | None = None,
+    command: list[str] | None = None,
+    allowed_targets: list[str] | None = None,
+    workspace_dir: str | None = None,
     rootless: bool = False,
-) -> Tuple[Dict[str, Any], NativeTrial]: ...
+) -> tuple[dict[str, Any], NativeTrial]: ...
 def recover_workspace_journals(workspace_dir: str) -> int: ...
-def isolation_capabilities() -> Tuple[bool, bool]: ...
+def isolation_capabilities() -> tuple[bool, bool]: ...
 def clone_directory(src: str, dst: str) -> None: ...

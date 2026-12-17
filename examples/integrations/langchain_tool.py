@@ -1,8 +1,10 @@
 """LangChain tool wrapper integration for dry-exec ephemeral exploration."""
 
 import asyncio
-from typing import Any, Dict, Optional, Type
+from typing import Any
+
 from pydantic import BaseModel, Field
+
 from dry_exec import Action, DryExecClient, Environment, StateDelta
 
 
@@ -16,7 +18,7 @@ class DryExecToolInput(BaseModel):
     mutation_type: str = Field(
         description="Operation classification (e.g., update, append, set)."
     )
-    payload: Dict[str, Any] = Field(
+    payload: dict[str, Any] = Field(
         default_factory=dict, description="Action payload parameters."
     )
 
@@ -29,9 +31,9 @@ class DryExecLangChainTool:
         "Execute an action ephemerally within an isolated kernel boundary (Linux namespaces or macOS Seatbelt) "
         "and return a deterministic StateDelta recording memory, filesystem, and network mutations."
     )
-    args_schema: Type[BaseModel] = DryExecToolInput
+    args_schema: type[BaseModel] = DryExecToolInput
 
-    def __init__(self, environment: Optional[Environment] = None):
+    def __init__(self, environment: Environment | None = None):
         self.environment = environment or Environment(
             name="langchain_ephemeral_env",
             allowed_mutation_targets={"database", "file", "network"},
@@ -44,7 +46,7 @@ class DryExecLangChainTool:
         action_id: str,
         target_resource: str,
         mutation_type: str,
-        payload: Dict[str, Any],
+        payload: dict[str, Any],
     ) -> str:
         """Synchronous run interface for LangChain."""
         return asyncio.run(
@@ -56,7 +58,7 @@ class DryExecLangChainTool:
         action_id: str,
         target_resource: str,
         mutation_type: str,
-        payload: Dict[str, Any],
+        payload: dict[str, Any],
     ) -> str:
         """Asynchronous execution interface for LangChain agent loops."""
         action = Action(

@@ -1,12 +1,14 @@
 """Type-safe Pydantic V2 schemas governing the pre-execution boundary."""
 
-from enum import Enum
-from typing import Any, Dict, List, Set
+from enum import StrEnum
+from typing import Any
+
 from pydantic import BaseModel, ConfigDict, Field, field_validator
+
 from dry_exec.exceptions import SchemaViolationError
 
 
-class SecurityLevel(str, Enum):
+class SecurityLevel(StrEnum):
     """Declared isolation strength, ordered from weakest to strongest.
 
     The current native backends provide PROCESS isolation (Linux namespaces + seccomp, macOS
@@ -29,7 +31,7 @@ class MockResponse(BaseModel):
     status_code: int = Field(
         default=200, ge=100, le=599, description="HTTP status code"
     )
-    headers: Dict[str, str] = Field(
+    headers: dict[str, str] = Field(
         default_factory=lambda: {"Content-Type": "application/json"},
         description="HTTP response headers",
     )
@@ -50,7 +52,7 @@ class MockResponse(BaseModel):
 
     @field_validator("headers")
     @classmethod
-    def _reject_crlf_headers(cls, headers: Dict[str, str]) -> Dict[str, str]:
+    def _reject_crlf_headers(cls, headers: dict[str, str]) -> dict[str, str]:
         for name, value in headers.items():
             if not name or any(ch in name for ch in ("\r", "\n", "\x00", ":")):
                 raise ValueError(f"Invalid HTTP header name: {name!r}")
@@ -75,7 +77,7 @@ class Action(BaseModel):
         min_length=1,
         description="Operation classification (e.g., set, append, delete)",
     )
-    payload: Dict[str, Any] = Field(
+    payload: dict[str, Any] = Field(
         default_factory=dict, description="State-mutation arguments and parameters"
     )
 
@@ -88,15 +90,15 @@ class Environment(BaseModel):
     name: str = Field(
         default="default_sandbox", description="Identifier for the target environment"
     )
-    allowed_mutation_targets: Set[str] = Field(
+    allowed_mutation_targets: set[str] = Field(
         default_factory=lambda: {"*"},
         description="Immutable allowlist of state fields or entities permitted for mutation",
     )
-    allowed_filesystem_roots: List[str] = Field(
+    allowed_filesystem_roots: list[str] = Field(
         default_factory=lambda: ["/tmp/dry_exec_ephemeral"],
         description="Ephemeral filesystem roots accessible to the execution layer; the first entry is mounted as the writable ephemeral root",
     )
-    allowed_api_endpoints: Dict[str, MockResponse] = Field(
+    allowed_api_endpoints: dict[str, MockResponse] = Field(
         default_factory=dict,
         description="Schema-driven API routes permitted for network interception with deterministic responses",
     )
@@ -121,7 +123,7 @@ class Environment(BaseModel):
         le=1.0,
         description="Calibrated risk ceiling; a score above it requires escalation",
     )
-    credential_masks: Dict[str, str] = Field(
+    credential_masks: dict[str, str] = Field(
         default_factory=dict,
         description="Mapping of phantom tokens to real secrets for zero-leakage masking",
     )

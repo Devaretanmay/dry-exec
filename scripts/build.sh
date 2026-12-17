@@ -1,13 +1,11 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-echo "==> Building Rust workspace..."
-if [ "$(uname)" = "Darwin" ]; then
-    echo "==> Detected macOS host: building native Darwin target..."
-    RUSTFLAGS="-C link-arg=-undefined -C link-arg=dynamic_lookup" cargo build --workspace
-else
-    cargo build --workspace
-fi
+ROOT="$(cd "$(dirname "$0")/.." && pwd)"
+cd "$ROOT"
+
+echo "==> Building Rust workspace (dry-exec-core, dry-exec-c, dry-exec-pyo3)..."
+cargo build --workspace
 
 if command -v maturin >/dev/null 2>&1; then
     echo "==> Building Python extension with maturin..."

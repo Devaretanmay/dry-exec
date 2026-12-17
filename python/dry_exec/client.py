@@ -4,14 +4,14 @@ import asyncio
 import hashlib
 import importlib.util
 import os
-from pathlib import Path
 import shutil
 import sys
 import tempfile
-from types import ModuleType
-from typing import Any, Dict, Optional, Tuple
 import uuid
 import zipfile
+from pathlib import Path
+from types import ModuleType
+from typing import Any
 
 from dry_exec.decision import enforce_escalation, parse_decision
 from dry_exec.exceptions import (
@@ -31,7 +31,7 @@ from dry_exec.models import (
 from dry_exec.schemas import Action, Environment, SecurityLevel
 
 
-def _load_module_from_path(so_path: Path) -> Optional[ModuleType]:
+def _load_module_from_path(so_path: Path) -> ModuleType | None:
     spec = importlib.util.spec_from_file_location("_dry_exec_ffi", so_path)
     if spec is None or spec.loader is None:
         return None
@@ -40,7 +40,7 @@ def _load_module_from_path(so_path: Path) -> Optional[ModuleType]:
     return mod
 
 
-def _load_native_ffi() -> Optional[Any]:
+def _load_native_ffi() -> Any | None:
     try:
         from dry_exec import _dry_exec_ffi as ffi
 
@@ -80,12 +80,12 @@ def _load_native_ffi() -> Optional[Any]:
     return None
 
 
-_dry_exec_ffi: Optional[Any] = _load_native_ffi()
+_dry_exec_ffi: Any | None = _load_native_ffi()
 
 
 def _sanitize_credentials(
-    raw_delta: Dict[str, Any], credential_masks: Dict[str, str]
-) -> Dict[str, Any]:
+    raw_delta: dict[str, Any], credential_masks: dict[str, str]
+) -> dict[str, Any]:
     """Sanitizes raw FFI dictionary by masking real secrets with phantom tokens."""
     if not credential_masks:
         return raw_delta
@@ -167,11 +167,11 @@ class Trial:
         delta: StateDelta,
         environment: Environment,
         action: Action,
-        scratch_dir: Optional[str] = None,
-        workspace_dir: Optional[str] = None,
-        ephemeral_dir: Optional[str] = None,
-        trial_root: Optional[str] = None,
-        _native_trial: Optional[Any] = None,
+        scratch_dir: str | None = None,
+        workspace_dir: str | None = None,
+        ephemeral_dir: str | None = None,
+        trial_root: str | None = None,
+        _native_trial: Any | None = None,
     ):
         self._delta = delta
         self._environment = environment
@@ -191,7 +191,7 @@ class Trial:
         return self._delta
 
     @property
-    def decision(self) -> Optional[DecisionReceipt]:
+    def decision(self) -> DecisionReceipt | None:
         """System-One decision receipt for this trial."""
         return self._delta.decision
 
@@ -258,7 +258,7 @@ class Trial:
                 shutil.rmtree(path, ignore_errors=True)
 
     @staticmethod
-    def _relative_source(raw_path: str, scratch: Path) -> Optional[Path]:
+    def _relative_source(raw_path: str, scratch: Path) -> Path | None:
         candidate = Path(raw_path)
         if candidate.is_absolute():
             # Resolve parent symlinks (for /tmp -> /private/tmp canonicalization) but keep the
@@ -328,7 +328,7 @@ class Trial:
         ws = Path(self._workspace_dir).resolve()
         sc = Path(self._scratch_dir).resolve()
 
-        operations: Dict[Path, str] = {}
+        operations: dict[Path, str] = {}
         for fs_mut in self._delta.fs_mutations:
             rel = self._relative_source(fs_mut.path, sc)
             if rel is not None:
@@ -339,7 +339,7 @@ class Trial:
 
         journal = Path(tempfile.mkdtemp(prefix=".dex_journal_", dir=str(ws)))
         stage = Path(tempfile.mkdtemp(prefix=".dex_stage_", dir=str(ws)))
-        backups: Dict[Path, Path] = {}
+        backups: dict[Path, Path] = {}
         applied: list[Path] = []
         created_dirs: list[Path] = []
         preserve_journal = False
@@ -482,7 +482,7 @@ class DryExecClient:
         environment: Environment,
         action: Action,
         trigger_blocked_syscall: bool = False,
-        request_to_trigger: Optional[Tuple[str, str, str]] = None,
+        request_to_trigger: tuple[str, str, str] | None = None,
     ) -> StateDelta:
         """Runs action within ephemeral boundary and returns computed StateDelta."""
         return await self._execute_internal(
@@ -495,10 +495,10 @@ class DryExecClient:
     @staticmethod
     def _build_mock_endpoint_tuples(
         environment: Environment,
-    ) -> Optional[list[Tuple[Any, ...]]]:
+    ) -> list[tuple[Any, ...]] | None:
         if not environment.allowed_api_endpoints:
             return None
-        mock_endpoints_tuples: list[Tuple[Any, ...]] = []
+        mock_endpoints_tuples: list[tuple[Any, ...]] = []
         for route_key, mock_resp in environment.allowed_api_endpoints.items():
             parts = route_key.strip().split(maxsplit=1)
             method = parts[0].upper() if parts else "GET"
@@ -517,7 +517,7 @@ class DryExecClient:
         return mock_endpoints_tuples
 
     @staticmethod
-    def _extract_command(action: Action) -> Optional[list[str]]:
+    def _extract_command(action: Action) -> list[str] | None:
         raw_command = action.payload.get("command")
         if isinstance(raw_command, list):
             return [str(part) for part in raw_command]
@@ -548,7 +548,7 @@ class DryExecClient:
 
     @staticmethod
     def _raw_to_state_delta(
-        raw_delta: Dict[str, Any], environment: Environment
+        raw_delta: dict[str, Any], environment: Environment
     ) -> StateDelta:
         if environment.credential_masks:
             raw_delta = _sanitize_credentials(raw_delta, environment.credential_masks)
@@ -635,8 +635,8 @@ class DryExecClient:
         environment: Environment,
         action: Action,
         trigger_blocked_syscall: bool = False,
-        request_to_trigger: Optional[Tuple[str, str, str]] = None,
-        workspace_root: Optional[str] = None,
+        request_to_trigger: tuple[str, str, str] | None = None,
+        workspace_root: str | None = None,
     ) -> StateDelta:
         # 1. Synchronous schema validation gatekeeping (pre-execution boundary)
         self._assert_security_level(environment)
@@ -663,7 +663,7 @@ class DryExecClient:
         command = self._extract_command(action)
 
         try:
-            raw_delta: Dict[str, Any] = await _wait_for_completion(
+            raw_delta: dict[str, Any] = await _wait_for_completion(
                 asyncio.to_thread(
                     self._ffi.execute_isolated_action,
                     action_payload_json,
@@ -705,13 +705,22 @@ class DryExecClient:
             )
         )
 
+    @staticmethod
+    def _resolve_workspace_dir(workspace_dir: str) -> str:
+        ws_path = Path(workspace_dir).resolve()
+        if not ws_path.is_dir():
+            raise FileNotFoundError(
+                f"workspace_dir does not exist or is not a directory: {ws_path}"
+            )
+        return str(ws_path)
+
     async def run_trial(
         self,
         environment: Environment,
         action: Action,
-        workspace_dir: Optional[str] = None,
+        workspace_dir: str | None = None,
         trigger_blocked_syscall: bool = False,
-        request_to_trigger: Optional[Tuple[str, str, str]] = None,
+        request_to_trigger: tuple[str, str, str] | None = None,
     ) -> Trial:
         """Executes an action within an ephemeral trial boundary with journaled commit/rollback.
 
@@ -731,14 +740,11 @@ class DryExecClient:
         ):
             self._assert_security_level(environment)
             environment.validate_action(action)
-            resolved_ws: Optional[str] = None
+            resolved_ws: str | None = None
             if workspace_dir is not None:
-                ws_path = Path(workspace_dir).resolve()
-                if not ws_path.is_dir():
-                    raise FileNotFoundError(
-                        f"workspace_dir does not exist or is not a directory: {ws_path}"
-                    )
-                resolved_ws = str(ws_path)
+                resolved_ws = await asyncio.to_thread(
+                    self._resolve_workspace_dir, workspace_dir
+                )
             decision_thresholds = (
                 environment.max_mutated_bytes,
                 environment.max_network_calls,
@@ -779,13 +785,10 @@ class DryExecClient:
         try:
             os.makedirs(ephemeral_dir, exist_ok=True)
             if workspace_dir is not None:
-                ws_path = Path(workspace_dir).resolve()
-                workspace_dir = str(ws_path)
-                if not ws_path.is_dir():
-                    raise FileNotFoundError(
-                        f"workspace_dir does not exist or is not a directory: {workspace_dir}"
-                    )
-                await self._clone_workspace(str(ws_path), scratch_dir)
+                workspace_dir = await asyncio.to_thread(
+                    self._resolve_workspace_dir, workspace_dir
+                )
+                await self._clone_workspace(workspace_dir, scratch_dir)
             else:
                 os.makedirs(scratch_dir, exist_ok=True)
 
@@ -817,16 +820,16 @@ class DryExecClient:
         self,
         environment: Environment,
         action: Action,
-        workspace_dir: Optional[str] = None,
+        workspace_dir: str | None = None,
         trigger_blocked_syscall: bool = False,
-        request_to_trigger: Optional[Tuple[str, str, str]] = None,
+        request_to_trigger: tuple[str, str, str] | None = None,
     ):
         """Async context manager for an ephemeral trial."""
 
         class _TrialContextManager:
             def __init__(self, client: "DryExecClient"):
                 self._client = client
-                self._trial: Optional[Trial] = None
+                self._trial: Trial | None = None
 
             async def __aenter__(self) -> Trial:
                 self._trial = await self._client.run_trial(

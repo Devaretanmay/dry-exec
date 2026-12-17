@@ -13,6 +13,7 @@ from dry_exec.mcp import sandboxed_mcp_call
 def test_async_callable_runner_awaits_function(tmp_path):
     import subprocess
     import sys
+
     from dry_exec import _callable_command
 
     async def write_receipt(path):
@@ -36,6 +37,7 @@ def test_mcp_runner_handles_multiline_decorators(tmp_path):
     import json
     import subprocess
     import sys
+
     from dry_exec.mcp import _prepare_tool_script
 
     def configure(**kwargs):
@@ -148,8 +150,8 @@ async def test_mcp_cleans_runner_when_boundary_fails(tmp_path, monkeypatch):
 
 @pytest.mark.asyncio
 async def test_mcp_rolls_back_when_decision_escalates(tmp_path):
-    from tests.test_trial_and_mcp import MockFFI
     from dry_exec import DecisionEscalationError
+    from tests.test_trial_and_mcp import MockFFI
 
     ffi = MockFFI()
     ffi.delta_dict["decision"].update(noul_trigger="escalate", choice="blocked")
@@ -177,6 +179,7 @@ async def test_mcp_rolls_back_when_decision_escalates(tmp_path):
 async def test_mcp_rejects_non_regular_result_files(tmp_path, kind):
     import os
     import re
+
     from tests.test_trial_and_mcp import MockFFI
 
     secret = tmp_path / "private.txt"

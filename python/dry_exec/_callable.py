@@ -4,7 +4,8 @@ import ast
 import inspect
 import tempfile
 import textwrap
-from typing import Any, Callable, Mapping, Optional, Tuple
+from collections.abc import Callable, Mapping
+from typing import Any
 
 
 class NonLiteralArgumentError(TypeError):
@@ -12,8 +13,8 @@ class NonLiteralArgumentError(TypeError):
 
 
 def validate_literal_args(
-    args: Tuple[Any, ...], kwargs: Mapping[str, Any]
-) -> Tuple[str, str]:
+    args: tuple[Any, ...], kwargs: Mapping[str, Any]
+) -> tuple[str, str]:
     """Verify args and kwargs serialize strictly as Python literal ASTs."""
     args_tuple = tuple(args)
     kwargs_dict = dict(kwargs)
@@ -49,9 +50,7 @@ def extract_callable_source(fn: Callable[..., Any]) -> str:
     return ast.unparse(definition)
 
 
-def write_temp_script(
-    script: str, *, prefix: str, directory: Optional[str] = None
-) -> str:
+def write_temp_script(script: str, *, prefix: str, directory: str | None = None) -> str:
     """Write a temporary Python script and return its filesystem path."""
     with tempfile.NamedTemporaryFile(
         mode="w", suffix=".py", prefix=prefix, dir=directory, delete=False

@@ -1,7 +1,7 @@
 //! Ephemeral mount namespace configuration and tmpfs overlay primitives.
 
 use crate::error::IsolationError;
-use nix::mount::{mount, MsFlags};
+use nix::mount::{MsFlags, mount};
 use std::path::{Path, PathBuf};
 
 /// Configuration for isolated mount namespaces.

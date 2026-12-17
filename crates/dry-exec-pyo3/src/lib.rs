@@ -25,8 +25,8 @@ use std::os::unix::io::{AsRawFd, FromRawFd};
 use std::path::PathBuf;
 #[cfg(target_os = "linux")]
 use std::process::Command;
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 fn map_trial_error(py: Python<'_>, err: dry_exec_core::trial::TrialError) -> PyResult<PyErr> {
@@ -82,14 +82,14 @@ fn detect_python_runtime_paths(
             roots.push(path);
         }
     }
-    if let Ok(base_exec) = sys.getattr("_base_executable") {
-        if let Ok(path) = base_exec.extract::<String>() {
-            let path = std::fs::canonicalize(&path).unwrap_or_else(|_| PathBuf::from(path));
-            if let Some(parent) = path.parent() {
-                if !roots.contains(&parent.to_path_buf()) {
-                    roots.push(parent.to_path_buf());
-                }
-            }
+    if let Ok(base_exec) = sys.getattr("_base_executable")
+        && let Ok(path) = base_exec.extract::<String>()
+    {
+        let path = std::fs::canonicalize(&path).unwrap_or_else(|_| PathBuf::from(path));
+        if let Some(parent) = path.parent()
+            && !roots.contains(&parent.to_path_buf())
+        {
+            roots.push(parent.to_path_buf());
         }
     }
     let mut exec_paths = vec![executable];
@@ -139,7 +139,7 @@ impl PyNativeTrial {
             dry_exec_core::trial::CommitAuthorization::Normal
         };
         let handle = Arc::clone(&self.handle);
-        let res = py.allow_threads(move || handle.commit(auth));
+        let res = py.detach(move || handle.commit(auth));
         match res {
             Ok(()) => Ok(()),
             Err(err) => Err(map_trial_error(py, err)?),
@@ -148,7 +148,7 @@ impl PyNativeTrial {
 
     fn rollback(&self, py: Python<'_>) -> PyResult<()> {
         let handle = Arc::clone(&self.handle);
-        let res = py.allow_threads(move || handle.rollback());
+        let res = py.detach(move || handle.rollback());
         match res {
             Ok(()) => Ok(()),
             Err(err) => Err(map_trial_error(py, err)?),
@@ -170,7 +170,7 @@ fn run_native_trial(
     allowed_targets: Option<Vec<String>>,
     workspace_dir: Option<String>,
     rootless: bool,
-) -> PyResult<(PyObject, PyNativeTrial)> {
+) -> PyResult<(Py<PyAny>, PyNativeTrial)> {
     validate_action_json(py, &action_json, allowed_targets.as_deref())?;
     let argv = command.ok_or_else(|| {
         SchemaViolationError::new_err("run_native_trial requires a non-empty command vector")
@@ -190,7 +190,7 @@ fn run_native_trial(
     cfg.extra_exec_paths = extra_exec_paths;
     cfg.limits.tracked_memory_bytes = memory_size;
 
-    let res = py.allow_threads(move || dry_exec_core::trial::run_workspace_trial(&cfg));
+    let res = py.detach(move || dry_exec_core::trial::run_workspace_trial(&cfg));
     match res {
         Ok(handle) => {
             let dict = delta_to_pydict(py, handle.delta().clone(), decision_thresholds)?;
@@ -223,8 +223,10 @@ struct PyMockEndpoint {
     jitter_ms: u64,
 }
 
-impl<'py> FromPyObject<'py> for PyMockEndpoint {
-    fn extract_bound(ob: &Bound<'py, PyAny>) -> PyResult<Self> {
+impl<'a, 'py> FromPyObject<'a, 'py> for PyMockEndpoint {
+    type Error = PyErr;
+
+    fn extract(ob: Borrowed<'a, 'py, PyAny>) -> PyResult<Self> {
         if let Ok((method, path, status_code, headers, body, latency_ms, jitter_ms)) = ob
             .extract::<(
                 String,
@@ -411,19 +413,18 @@ fn validate_action_json(
         ));
     }
 
-    if let Some(allowed) = allowed_targets {
-        if !allowed
+    if let Some(allowed) = allowed_targets
+        && !allowed
             .iter()
             .any(|candidate| candidate == "*" || candidate == &target_resource)
-        {
-            let error = SchemaViolationError::new_err(format!(
-                "Action targeting resource '{target_resource}' violates the native schema boundary"
-            ));
-            let value = error.value(py);
-            value.setattr("invalid_target", target_resource)?;
-            value.setattr("violation_type", "unauthorized_mutation_target")?;
-            return Err(error);
-        }
+    {
+        let error = SchemaViolationError::new_err(format!(
+            "Action targeting resource '{target_resource}' violates the native schema boundary"
+        ));
+        let value = error.value(py);
+        value.setattr("invalid_target", target_resource)?;
+        value.setattr("violation_type", "unauthorized_mutation_target")?;
+        return Err(error);
     }
 
     Ok(())
@@ -447,7 +448,7 @@ fn execute_isolated_action(
     allowed_targets: Option<Vec<String>>,
     workspace_root: Option<String>,
     rootless: bool,
-) -> PyResult<PyObject> {
+) -> PyResult<Py<PyAny>> {
     #[cfg(target_os = "linux")]
     use dry_exec_core::delta::AnonymousMemoryRegion;
     use dry_exec_core::delta::DeltaCoordinator;
@@ -472,7 +473,7 @@ fn execute_isolated_action(
     };
 
     #[cfg(target_os = "linux")]
-    let result = py.allow_threads(|| {
+    let result = py.detach(|| {
         use dry_exec_core::error::BoundaryExitStatus;
         use dry_exec_core::isolation::{
             execute_isolated_process_with_inspection, landlock_supported, MountConfig,
@@ -642,18 +643,17 @@ fn execute_isolated_action(
                         let _ =
                             libc::syscall(libc::SYS_socket, libc::AF_INET, libc::SOCK_STREAM, 0);
                     }
-                } else if let Some((method, path, body)) = request_to_trigger {
-                    if let Some(port) = proxy_port {
-                        if let Ok(mut stream) = TcpStream::connect(format!("127.0.0.1:{port}")) {
-                            let req = format!(
-                                "{method} {path} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nContent-Length: {}\r\n\r\n{body}",
-                                body.len()
-                            );
-                            let _ = stream.write_all(req.as_bytes());
-                            let mut resp = Vec::new();
-                            let _ = stream.read_to_end(&mut resp);
-                        }
-                    }
+                } else if let Some((method, path, body)) = request_to_trigger
+                    && let Some(port) = proxy_port
+                    && let Ok(mut stream) = TcpStream::connect(format!("127.0.0.1:{port}"))
+                {
+                    let req = format!(
+                        "{method} {path} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nContent-Length: {}\r\n\r\n{body}",
+                        body.len()
+                    );
+                    let _ = stream.write_all(req.as_bytes());
+                    let mut resp = Vec::new();
+                    let _ = stream.read_to_end(&mut resp);
                 } else if raw_ptr > 0 {
                     let target = raw_ptr as *mut u8;
                     let payload = [0xDE, 0xAD, 0xBE, 0xEF];
@@ -723,7 +723,7 @@ fn execute_isolated_action(
     });
 
     #[cfg(target_os = "macos")]
-    let result = py.allow_threads(|| {
+    let result = py.detach(|| {
         use dry_exec_core::isolation::{
             execute_macos_command, execute_macos_isolated_process, validate_macos_writable_root,
             SeatbeltConfig,
@@ -806,18 +806,17 @@ fn execute_isolated_action(
                 return 0;
             }
 
-            if let Some((method, path, body)) = request_to_trigger {
-                if let Some(port) = proxy_port {
-                    if let Ok(mut stream) = TcpStream::connect(format!("127.0.0.1:{port}")) {
-                        let req = format!(
-                            "{method} {path} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nContent-Length: {}\r\n\r\n{body}",
-                            body.len()
-                        );
-                        let _ = stream.write_all(req.as_bytes());
-                        let mut resp = Vec::new();
-                        let _ = stream.read_to_end(&mut resp);
-                    }
-                }
+            if let Some((method, path, body)) = request_to_trigger
+                && let Some(port) = proxy_port
+                && let Ok(mut stream) = TcpStream::connect(format!("127.0.0.1:{port}"))
+            {
+                let req = format!(
+                    "{method} {path} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nContent-Length: {}\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = stream.write_all(req.as_bytes());
+                let mut resp = Vec::new();
+                let _ = stream.read_to_end(&mut resp);
             }
             0
             })
@@ -876,8 +875,8 @@ fn delta_to_pydict(
     py: Python<'_>,
     delta: dry_exec_core::delta::StateDelta,
     decision_thresholds: Option<(usize, usize, f32)>,
-) -> PyResult<PyObject> {
-    use dry_exec_core::decision::{evaluate, DeltaSummary, Environment};
+) -> PyResult<Py<PyAny>> {
+    use dry_exec_core::decision::{DeltaSummary, Environment, evaluate};
 
     // System-One decision layer: the receipt is computed from the scalar summary of the
     // state delta and the calibrated thresholds, in this single FFI crossing.
@@ -992,7 +991,7 @@ fn delta_to_pydict(
     decision_dict.set_item("reason", receipt.reason)?;
     dict.set_item("decision", decision_dict)?;
 
-    Ok(dict.into())
+    Ok(dict.into_any().unbind())
 }
 
 fn map_boundary_error(py: Python<'_>, err_msg: String) -> PyResult<PyErr> {

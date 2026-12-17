@@ -493,8 +493,10 @@ fn handle_tls_connection(
     };
     let cert_der = rustls::pki_types::CertificateDer::from(certificate.cert.der().to_vec());
     let key_der = rustls::pki_types::PrivateKeyDer::Pkcs8(
-        rustls::pki_types::PrivatePkcs8KeyDer::from(certificate.key_pair.serialize_der()),
+        rustls::pki_types::PrivatePkcs8KeyDer::from(certificate.signing_key.serialize_der()),
     );
+    // Keep ring provider so minimal C-only toolchains build without cmake/nasm (rustls 0.23 deprecated it solely for PQ TLS).
+    #[allow(deprecated)]
     let config = match rustls::ServerConfig::builder()
         .with_no_client_auth()
         .with_single_cert(vec![cert_der], key_der)
@@ -565,32 +567,30 @@ fn handle_connection(
         return;
     }
 
-    if !schema.allowed_hosts.is_empty() {
-        if let Some((_, host)) = parsed
+    if !schema.allowed_hosts.is_empty()
+        && let Some((_, host)) = parsed
             .headers
             .iter()
             .find(|(name, _)| name.eq_ignore_ascii_case("host"))
-        {
-            if !schema.allows_host(host) {
-                schema_breaches.fetch_add(1, Ordering::Relaxed);
-                let mut h = HashMap::new();
-                h.insert("Content-Type".to_string(), "application/json".to_string());
-                let body = b"{\"error\":\"Schema boundary breach: host not allowed\"}".to_vec();
-                push_intercepted(
-                    intercepted,
-                    InterceptedRequest {
-                        method: parsed.method,
-                        url: parsed.target,
-                        headers: parsed.headers,
-                        request_body: Vec::new(),
-                        response_status: 403,
-                        response_body: body.clone(),
-                    },
-                );
-                let _ = stream.write_all(&mock_response_bytes(403, &h, &body));
-                return;
-            }
-        }
+        && !schema.allows_host(host)
+    {
+        schema_breaches.fetch_add(1, Ordering::Relaxed);
+        let mut h = HashMap::new();
+        h.insert("Content-Type".to_string(), "application/json".to_string());
+        let body = b"{\"error\":\"Schema boundary breach: host not allowed\"}".to_vec();
+        push_intercepted(
+            intercepted,
+            InterceptedRequest {
+                method: parsed.method,
+                url: parsed.target,
+                headers: parsed.headers,
+                request_body: Vec::new(),
+                response_status: 403,
+                response_body: body.clone(),
+            },
+        );
+        let _ = stream.write_all(&mock_response_bytes(403, &h, &body));
+        return;
     }
 
     serve_schema_response(&mut stream, schema, intercepted, schema_breaches, parsed);

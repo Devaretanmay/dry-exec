@@ -2,10 +2,10 @@
 #![cfg(target_os = "macos")]
 
 use dry_exec_core::delta::{
-    apfs_clone_directory, compute_macos_fs_delta, FsMutation, MockResponse, NetworkMockSchema,
-    TransparentProxy,
+    FsMutation, MockResponse, NetworkMockSchema, TransparentProxy, apfs_clone_directory,
+    compute_macos_fs_delta,
 };
-use dry_exec_core::isolation::{generate_seatbelt_profile, SeatbeltConfig};
+use dry_exec_core::isolation::{SeatbeltConfig, generate_seatbelt_profile};
 use std::fs;
 use std::io::{Read, Write};
 use std::net::TcpStream;

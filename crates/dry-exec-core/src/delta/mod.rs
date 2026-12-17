@@ -15,11 +15,11 @@ pub mod macos_fs;
 
 pub use clone::clone_directory;
 pub use fs::{FsSnapshot, InodeRecord, MAX_DIFF_CAPTURE_BYTES};
+pub use memory::{AnonymousMemoryRegion, PAGE_SIZE};
 #[cfg(target_os = "linux")]
 pub use memory::{clear_soft_dirty_bits, read_process_memory};
-pub use memory::{AnonymousMemoryRegion, PAGE_SIZE};
 pub use network::{
-    bind_loopback_listener, MockResponse, NetworkBoundary, NetworkMockSchema, TransparentProxy,
+    MockResponse, NetworkBoundary, NetworkMockSchema, TransparentProxy, bind_loopback_listener,
 };
 #[cfg(target_os = "linux")]
 pub use pagemap::scan_dirty_pages;

@@ -15,15 +15,15 @@ pub mod seccomp;
 pub use landlock::{apply_write_containment, landlock_abi, landlock_supported};
 #[cfg(target_os = "linux")]
 pub use mount::{
-    mount_ephemeral_tmpfs, mount_sterile_proc, restrict_root_readonly,
-    set_mount_propagation_private, MountConfig,
+    MountConfig, mount_ephemeral_tmpfs, mount_sterile_proc, restrict_root_readonly,
+    set_mount_propagation_private,
 };
 #[cfg(target_os = "linux")]
-pub use namespace::{bring_loopback_up, user_namespace_supported, NamespaceFlags};
+pub use namespace::{NamespaceFlags, bring_loopback_up, user_namespace_supported};
 #[cfg(target_os = "linux")]
 pub use process::{
-    execute_isolated_process, execute_isolated_process_with_inspection, BoundaryContext,
-    ProcessBoundaryConfig,
+    BoundaryContext, ProcessBoundaryConfig, execute_isolated_process,
+    execute_isolated_process_with_inspection,
 };
 #[cfg(target_os = "linux")]
 pub use seccomp::{SeccompFilter, SyscallAction};
@@ -35,10 +35,10 @@ pub mod macos_seatbelt;
 
 #[cfg(target_os = "macos")]
 pub use macos_process::{
-    execute_macos_command, execute_macos_command_with_limits, execute_macos_isolated_process,
-    MacosCommandLimits, MacosCommandOutcome,
+    MacosCommandLimits, MacosCommandOutcome, execute_macos_command,
+    execute_macos_command_with_limits, execute_macos_isolated_process,
 };
 #[cfg(target_os = "macos")]
 pub use macos_seatbelt::{
-    apply_seatbelt_profile, generate_seatbelt_profile, validate_macos_writable_root, SeatbeltConfig,
+    SeatbeltConfig, apply_seatbelt_profile, generate_seatbelt_profile, validate_macos_writable_root,
 };

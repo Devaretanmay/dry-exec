@@ -104,10 +104,10 @@ impl DryexecError {
 }
 
 pub(crate) fn sanitize_cstring(raw: &str) -> CString {
-    if !raw.as_bytes().contains(&0) {
-        if let Ok(cstr) = CString::new(raw) {
-            return cstr;
-        }
+    if !raw.as_bytes().contains(&0)
+        && let Ok(cstr) = CString::new(raw)
+    {
+        return cstr;
     }
     let filtered: Vec<u8> = raw.as_bytes().iter().copied().filter(|&b| b != 0).collect();
     CString::new(filtered).unwrap_or_default()
@@ -135,7 +135,7 @@ pub(crate) fn path_to_cstring_opt(path: Option<PathBuf>) -> Option<CString> {
 }
 
 /// Return the status code carried by `err`, or `DryexecStatus::InvalidArgument` if `err == NULL`.
-#[no_mangle]
+#[unsafe(no_mangle)]
 pub extern "C" fn dryexec_error_code(err: *const DryexecError) -> DryexecStatus {
     if err.is_null() {
         return DryexecStatus::InvalidArgument;
@@ -145,7 +145,7 @@ pub extern "C" fn dryexec_error_code(err: *const DryexecError) -> DryexecStatus 
 
 /// Return a borrowed UTF-8 NUL-terminated error message, or NULL if `err == NULL`.
 /// Valid until `dryexec_error_free(err)`.
-#[no_mangle]
+#[unsafe(no_mangle)]
 pub extern "C" fn dryexec_error_message(err: *const DryexecError) -> *const c_char {
     if err.is_null() {
         return std::ptr::null();
@@ -154,7 +154,7 @@ pub extern "C" fn dryexec_error_message(err: *const DryexecError) -> *const c_ch
 }
 
 /// Return the intercepted syscall number when `code == SyscallViolation`, or 0 otherwise.
-#[no_mangle]
+#[unsafe(no_mangle)]
 pub extern "C" fn dryexec_error_syscall_nr(err: *const DryexecError) -> u32 {
     if err.is_null() {
         return 0;
@@ -163,7 +163,7 @@ pub extern "C" fn dryexec_error_syscall_nr(err: *const DryexecError) -> u32 {
 }
 
 /// Return the instruction pointer when `code == SyscallViolation`, or 0 otherwise.
-#[no_mangle]
+#[unsafe(no_mangle)]
 pub extern "C" fn dryexec_error_instruction_pointer(err: *const DryexecError) -> u64 {
     if err.is_null() {
         return 0;
@@ -172,7 +172,7 @@ pub extern "C" fn dryexec_error_instruction_pointer(err: *const DryexecError) ->
 }
 
 /// Return the preserved journal path if commit entered `RecoveryNeeded`, or NULL otherwise.
-#[no_mangle]
+#[unsafe(no_mangle)]
 pub extern "C" fn dryexec_error_recovery_journal_path(err: *const DryexecError) -> *const c_char {
     if err.is_null() {
         return std::ptr::null();
@@ -185,7 +185,7 @@ pub extern "C" fn dryexec_error_recovery_journal_path(err: *const DryexecError) 
 }
 
 /// Free a `DryexecError` allocated by the library. Passing NULL is a safe no-op.
-#[no_mangle]
+#[unsafe(no_mangle)]
 pub extern "C" fn dryexec_error_free(err: *mut DryexecError) {
     if !err.is_null() {
         unsafe {

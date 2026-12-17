@@ -32,13 +32,13 @@ fn borrowed_bytes(buf: &[u8], out_len: *mut usize) -> *const u8 {
 }
 
 /// Command exit code returned inside the sandbox (`-1` if `trial == NULL`).
-#[no_mangle]
+#[unsafe(no_mangle)]
 pub extern "C" fn dryexec_trial_exit_code(trial: *const DryexecTrial) -> i32 {
     with_trial(trial, -1, |t| t.inner.delta().exit_code)
 }
 
 /// Borrowed captured stdout bytes (valid until `dryexec_trial_free`). Sets `*out_len`.
-#[no_mangle]
+#[unsafe(no_mangle)]
 pub extern "C" fn dryexec_trial_stdout(
     trial: *const DryexecTrial,
     out_len: *mut usize,
@@ -49,13 +49,13 @@ pub extern "C" fn dryexec_trial_stdout(
 }
 
 /// Whether captured stdout exceeded `max_stdout_bytes` and was truncated.
-#[no_mangle]
+#[unsafe(no_mangle)]
 pub extern "C" fn dryexec_trial_stdout_truncated(trial: *const DryexecTrial) -> bool {
     with_trial(trial, false, |t| t.inner.delta().stdout_truncated)
 }
 
 /// Borrowed captured stderr bytes (valid until `dryexec_trial_free`). Sets `*out_len`.
-#[no_mangle]
+#[unsafe(no_mangle)]
 pub extern "C" fn dryexec_trial_stderr(
     trial: *const DryexecTrial,
     out_len: *mut usize,
@@ -66,38 +66,38 @@ pub extern "C" fn dryexec_trial_stderr(
 }
 
 /// Whether captured stderr exceeded `max_stderr_bytes` and was truncated.
-#[no_mangle]
+#[unsafe(no_mangle)]
 pub extern "C" fn dryexec_trial_stderr_truncated(trial: *const DryexecTrial) -> bool {
     with_trial(trial, false, |t| t.inner.delta().stderr_truncated)
 }
 
-#[no_mangle]
+#[unsafe(no_mangle)]
 pub extern "C" fn dryexec_trial_duration_nanos(trial: *const DryexecTrial) -> u64 {
     with_trial(trial, 0, |t| t.inner.delta().duration_nanos)
 }
 
-#[no_mangle]
+#[unsafe(no_mangle)]
 pub extern "C" fn dryexec_trial_total_bytes_mutated(trial: *const DryexecTrial) -> u64 {
     with_trial(trial, 0, |t| t.inner.delta().total_bytes_mutated as u64)
 }
 
-#[no_mangle]
+#[unsafe(no_mangle)]
 pub extern "C" fn dryexec_trial_schema_breaches(trial: *const DryexecTrial) -> usize {
     with_trial(trial, 0, |t| t.inner.delta().schema_breaches)
 }
 
-#[no_mangle]
+#[unsafe(no_mangle)]
 pub extern "C" fn dryexec_trial_deferred_hazards(trial: *const DryexecTrial) -> usize {
     with_trial(trial, 0, |t| t.deferred_hazards)
 }
 
 /// Number of filesystem mutations recorded for this trial.
-#[no_mangle]
+#[unsafe(no_mangle)]
 pub extern "C" fn dryexec_trial_fs_mutation_count(trial: *const DryexecTrial) -> usize {
     with_trial(trial, 0, |t| t.fs_views.len())
 }
 
-#[no_mangle]
+#[unsafe(no_mangle)]
 pub extern "C" fn dryexec_trial_fs_mutation_kind(
     trial: *const DryexecTrial,
     index: usize,
@@ -110,7 +110,7 @@ pub extern "C" fn dryexec_trial_fs_mutation_kind(
 }
 
 /// Borrowed UTF-8 relative path for `fs_mutations[index]`, or NULL if out of range.
-#[no_mangle]
+#[unsafe(no_mangle)]
 pub extern "C" fn dryexec_trial_fs_mutation_path(
     trial: *const DryexecTrial,
     index: usize,
@@ -122,7 +122,7 @@ pub extern "C" fn dryexec_trial_fs_mutation_path(
     })
 }
 
-#[no_mangle]
+#[unsafe(no_mangle)]
 pub extern "C" fn dryexec_trial_fs_mutation_is_hazard(
     trial: *const DryexecTrial,
     index: usize,
@@ -132,7 +132,7 @@ pub extern "C" fn dryexec_trial_fs_mutation_is_hazard(
     })
 }
 
-#[no_mangle]
+#[unsafe(no_mangle)]
 pub extern "C" fn dryexec_trial_fs_mutation_mode(
     trial: *const DryexecTrial,
     index: usize,
@@ -151,7 +151,7 @@ pub extern "C" fn dryexec_trial_fs_mutation_mode(
     })
 }
 
-#[no_mangle]
+#[unsafe(no_mangle)]
 pub extern "C" fn dryexec_trial_fs_mutation_size(
     trial: *const DryexecTrial,
     index: usize,
@@ -171,7 +171,7 @@ pub extern "C" fn dryexec_trial_fs_mutation_size(
 }
 
 /// Original baseline file size in bytes (only valid when `kind == Modified`).
-#[no_mangle]
+#[unsafe(no_mangle)]
 pub extern "C" fn dryexec_trial_fs_mutation_original_size(
     trial: *const DryexecTrial,
     index: usize,
@@ -185,7 +185,7 @@ pub extern "C" fn dryexec_trial_fs_mutation_original_size(
 }
 
 /// Post-execution mutated file size in bytes (or created size for `Created`).
-#[no_mangle]
+#[unsafe(no_mangle)]
 pub extern "C" fn dryexec_trial_fs_mutation_mutated_size(
     trial: *const DryexecTrial,
     index: usize,
@@ -197,7 +197,7 @@ pub extern "C" fn dryexec_trial_fs_mutation_mutated_size(
     })
 }
 
-#[no_mangle]
+#[unsafe(no_mangle)]
 pub extern "C" fn dryexec_trial_fs_mutation_captured_original_bytes(
     trial: *const DryexecTrial,
     index: usize,
@@ -210,7 +210,7 @@ pub extern "C" fn dryexec_trial_fs_mutation_captured_original_bytes(
     })
 }
 
-#[no_mangle]
+#[unsafe(no_mangle)]
 pub extern "C" fn dryexec_trial_fs_mutation_captured_mutated_bytes(
     trial: *const DryexecTrial,
     index: usize,
@@ -224,7 +224,7 @@ pub extern "C" fn dryexec_trial_fs_mutation_captured_mutated_bytes(
 }
 
 /// Returns `true` only when both baseline and mutated byte payloads were captured completely.
-#[no_mangle]
+#[unsafe(no_mangle)]
 pub extern "C" fn dryexec_trial_fs_mutation_capture_complete(
     trial: *const DryexecTrial,
     index: usize,
@@ -238,7 +238,7 @@ pub extern "C" fn dryexec_trial_fs_mutation_capture_complete(
 }
 
 /// Returns `true` when captured byte deltas were truncated by `max_capture_bytes`.
-#[no_mangle]
+#[unsafe(no_mangle)]
 pub extern "C" fn dryexec_trial_fs_mutation_is_truncated(
     trial: *const DryexecTrial,
     index: usize,
@@ -252,7 +252,7 @@ pub extern "C" fn dryexec_trial_fs_mutation_is_truncated(
 }
 
 /// Copy the 32-byte full-file baseline SHA-256 digest into `out_sha256` if available.
-#[no_mangle]
+#[unsafe(no_mangle)]
 pub extern "C" fn dryexec_trial_fs_mutation_original_sha256(
     trial: *const DryexecTrial,
     index: usize,
@@ -279,7 +279,7 @@ pub extern "C" fn dryexec_trial_fs_mutation_original_sha256(
 }
 
 /// Copy the 32-byte full-file mutated SHA-256 digest into `out_sha256` if available.
-#[no_mangle]
+#[unsafe(no_mangle)]
 pub extern "C" fn dryexec_trial_fs_mutation_mutated_sha256(
     trial: *const DryexecTrial,
     index: usize,
@@ -305,7 +305,7 @@ pub extern "C" fn dryexec_trial_fs_mutation_mutated_sha256(
     })
 }
 
-#[no_mangle]
+#[unsafe(no_mangle)]
 pub extern "C" fn dryexec_trial_fs_mutation_delta_count(
     trial: *const DryexecTrial,
     fs_index: usize,
@@ -317,7 +317,7 @@ pub extern "C" fn dryexec_trial_fs_mutation_delta_count(
 
 /// Access a captured byte-delta window for `fs_mutations[fs_index]`. Returned buffers are borrowed
 /// from `trial`. Returns `false` if any index is invalid.
-#[no_mangle]
+#[unsafe(no_mangle)]
 pub extern "C" fn dryexec_trial_fs_mutation_delta(
     trial: *const DryexecTrial,
     fs_index: usize,
@@ -391,12 +391,12 @@ pub extern "C" fn dryexec_trial_fs_mutation_delta(
     })
 }
 
-#[no_mangle]
+#[unsafe(no_mangle)]
 pub extern "C" fn dryexec_trial_network_count(trial: *const DryexecTrial) -> usize {
     with_trial(trial, 0, |t| t.net_views.len())
 }
 
-#[no_mangle]
+#[unsafe(no_mangle)]
 pub extern "C" fn dryexec_trial_network_method(
     trial: *const DryexecTrial,
     index: usize,
@@ -408,7 +408,7 @@ pub extern "C" fn dryexec_trial_network_method(
     })
 }
 
-#[no_mangle]
+#[unsafe(no_mangle)]
 pub extern "C" fn dryexec_trial_network_url(
     trial: *const DryexecTrial,
     index: usize,
@@ -420,7 +420,7 @@ pub extern "C" fn dryexec_trial_network_url(
     })
 }
 
-#[no_mangle]
+#[unsafe(no_mangle)]
 pub extern "C" fn dryexec_trial_network_response_status(
     trial: *const DryexecTrial,
     index: usize,
@@ -430,7 +430,7 @@ pub extern "C" fn dryexec_trial_network_response_status(
     })
 }
 
-#[no_mangle]
+#[unsafe(no_mangle)]
 pub extern "C" fn dryexec_trial_network_request_body(
     trial: *const DryexecTrial,
     index: usize,
@@ -444,7 +444,7 @@ pub extern "C" fn dryexec_trial_network_request_body(
     })
 }
 
-#[no_mangle]
+#[unsafe(no_mangle)]
 pub extern "C" fn dryexec_trial_network_response_body(
     trial: *const DryexecTrial,
     index: usize,
@@ -458,7 +458,7 @@ pub extern "C" fn dryexec_trial_network_response_body(
     })
 }
 
-#[no_mangle]
+#[unsafe(no_mangle)]
 pub extern "C" fn dryexec_trial_decision_choice(trial: *const DryexecTrial) -> DryexecChoice {
     with_trial(trial, DryexecChoice::Missing, |t| {
         match t.inner.decision().map(|d| d.choice) {
@@ -470,7 +470,7 @@ pub extern "C" fn dryexec_trial_decision_choice(trial: *const DryexecTrial) -> D
     })
 }
 
-#[no_mangle]
+#[unsafe(no_mangle)]
 pub extern "C" fn dryexec_trial_decision_noul(trial: *const DryexecTrial) -> DryexecNoul {
     with_trial(trial, DryexecNoul::Missing, |t| {
         match t.inner.decision().map(|d| d.noul_trigger) {
@@ -481,14 +481,14 @@ pub extern "C" fn dryexec_trial_decision_noul(trial: *const DryexecTrial) -> Dry
     })
 }
 
-#[no_mangle]
+#[unsafe(no_mangle)]
 pub extern "C" fn dryexec_trial_decision_risk_score(trial: *const DryexecTrial) -> f32 {
     with_trial(trial, 1.0, |t| {
         t.inner.decision().map_or(1.0, |d| d.risk_score.value())
     })
 }
 
-#[no_mangle]
+#[unsafe(no_mangle)]
 pub extern "C" fn dryexec_trial_decision_reason(trial: *const DryexecTrial) -> *const c_char {
     with_trial(trial, std::ptr::null(), |t| {
         t.decision_reason

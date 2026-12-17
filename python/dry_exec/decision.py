@@ -5,12 +5,13 @@ module maps the routed receipt onto the type-safe model and enforces escalation 
 entry points. No scoring logic is duplicated here.
 """
 
-from typing import Any, Dict, Optional
+from typing import Any
+
 from dry_exec.exceptions import DecisionEscalationError
 from dry_exec.models import DecisionReceipt, Noul
 
 
-def parse_decision(raw: Optional[Dict[str, Any]]) -> Optional[DecisionReceipt]:
+def parse_decision(raw: dict[str, Any] | None) -> DecisionReceipt | None:
     """Maps the FFI decision payload onto the type-safe receipt model."""
     if not raw:
         return None
@@ -22,14 +23,12 @@ def parse_decision(raw: Optional[Dict[str, Any]]) -> Optional[DecisionReceipt]:
     )
 
 
-def is_escalated(receipt: Optional[DecisionReceipt]) -> bool:
+def is_escalated(receipt: DecisionReceipt | None) -> bool:
     """Whether the receipt requires explicit escalation approval before committing."""
     return receipt is not None and receipt.noul_trigger is Noul.ESCALATE
 
 
-def enforce_escalation(
-    receipt: Optional[DecisionReceipt], *, force: bool = False
-) -> None:
+def enforce_escalation(receipt: DecisionReceipt | None, *, force: bool = False) -> None:
     """Halts control flow unless the receipt routes to auto-commit or the commit is forced."""
     if receipt is None or receipt.noul_trigger is not Noul.ESCALATE or force:
         return

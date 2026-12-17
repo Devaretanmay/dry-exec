@@ -1,8 +1,8 @@
 """Verification suite for Loop 7: Production-Ready Example Workflows."""
 
 import pytest
-import dry_exec.client
 
+import dry_exec.client
 from examples.api_payment_exploration import run_api_payment_exploration
 from examples.type_safe_db_migration import run_self_correcting_db_migration
 

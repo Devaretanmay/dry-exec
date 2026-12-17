@@ -2,7 +2,7 @@
 
 use crate::error::{BoundaryExitStatus, IsolationError};
 use crate::isolation::macos_seatbelt::{
-    apply_seatbelt_profile, generate_seatbelt_profile, SeatbeltConfig,
+    SeatbeltConfig, apply_seatbelt_profile, generate_seatbelt_profile,
 };
 use std::io::{Read, Write};
 use std::os::unix::io::FromRawFd;

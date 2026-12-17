@@ -7,14 +7,14 @@ import inspect
 import os
 import sys
 import uuid
-from typing import Any, Callable, Coroutine, Optional, Set, Tuple, TypeVar, Union
+from collections.abc import Callable, Coroutine
+from typing import Any, TypeVar
 
 from dry_exec._callable import (
     extract_callable_source,
     validate_literal_args,
     write_temp_script,
 )
-
 from dry_exec.agent import Agent, AgentExecutionResult, DryExecAgent
 from dry_exec.client import DryExecClient, Trial
 from dry_exec.decision import (
@@ -65,8 +65,8 @@ def _exec_coro_safely(coro: Coroutine[Any, Any, _T]) -> _T:
 
 
 def _callable_command(
-    fn: Callable[..., Any], args: Tuple[Any, ...], kwargs: dict[str, Any]
-) -> Tuple[list[str], str]:
+    fn: Callable[..., Any], args: tuple[Any, ...], kwargs: dict[str, Any]
+) -> tuple[list[str], str]:
     """Create a short-lived Python worker script for isolated execution."""
     args_repr, kwargs_repr = validate_literal_args(args, kwargs)
     source = extract_callable_source(fn)
@@ -81,9 +81,9 @@ def _callable_command(
 def _prepare_callable_action(
     fn: Callable[..., Any],
     target_name: str,
-    args: Tuple[Any, ...],
+    args: tuple[Any, ...],
     kwargs: dict[str, Any],
-) -> Tuple[Action, str]:
+) -> tuple[Action, str]:
     command, script_path = _callable_command(fn, args, kwargs)
     action = Action(
         action_id=f"act_{target_name}_{uuid.uuid4().hex[:6]}",
@@ -109,7 +109,7 @@ async def _execute_with_workspace(
     client: "DryExecClient",
     environment: Environment,
     action: Action,
-    workspace_dir: Optional[str],
+    workspace_dir: str | None,
     commit: bool,
 ) -> StateDelta:
     """Execute against a workspace trial and apply the captured delta exactly once.
@@ -147,14 +147,14 @@ async def _execute_with_workspace(
 
 
 def dry_run(
-    func: Optional[Callable] = None,
+    func: Callable | None = None,
     *,
-    environment: Optional[Environment] = None,
-    allowed_targets: Optional[Set[str]] = None,
+    environment: Environment | None = None,
+    allowed_targets: set[str] | None = None,
     memory_limit_bytes: int = 64 * 1024 * 1024,
     commit: bool = False,
-    workspace_dir: Optional[str] = None,
-    client: Optional[DryExecClient] = None,
+    workspace_dir: str | None = None,
+    client: DryExecClient | None = None,
 ):
     """Decorator wrapping function execution within an ephemeral kernel isolation boundary.
 
@@ -218,12 +218,12 @@ def dry_run(
 
 
 def run(
-    target: Union[Callable, str],
+    target: Callable | str,
     *args,
-    environment: Optional[Environment] = None,
+    environment: Environment | None = None,
     commit: bool = False,
-    workspace_dir: Optional[str] = None,
-    client: Optional[DryExecClient] = None,
+    workspace_dir: str | None = None,
+    client: DryExecClient | None = None,
     **kwargs,
 ) -> StateDelta:
     """Executes a callable or shell command within an ephemeral isolation boundary."""
@@ -265,35 +265,35 @@ def run(
 
 
 __all__ = [
+    "Action",
     "Agent",
     "AgentExecutionResult",
-    "DryExecAgent",
-    "dry_run",
-    "run",
-    "DryExecClient",
-    "Trial",
-    "sandboxed_mcp_tool",
-    "sandboxed_mcp_call",
-    "SandboxedToolResult",
-    "Environment",
-    "SecurityLevel",
-    "Action",
-    "MockResponse",
-    "StateDelta",
-    "PageMutation",
     "ByteDelta",
+    "Choice",
+    "DecisionEscalationError",
+    "DecisionReceipt",
+    "DryExecAgent",
+    "DryExecClient",
+    "DryExecError",
+    "Environment",
     "FsMutation",
     "InterceptedRequest",
-    "Choice",
+    "IsolationSetupError",
+    "MockResponse",
     "Noul",
-    "DecisionReceipt",
+    "PageMutation",
+    "SandboxedToolResult",
+    "SchemaViolationError",
+    "SecurityLevel",
+    "StateDelta",
+    "StateDeltaComputationError",
+    "SyscallBoundaryError",
+    "Trial",
+    "dry_run",
+    "enforce_escalation",
     "is_escalated",
     "parse_decision",
-    "enforce_escalation",
-    "DryExecError",
-    "SchemaViolationError",
-    "SyscallBoundaryError",
-    "IsolationSetupError",
-    "StateDeltaComputationError",
-    "DecisionEscalationError",
+    "run",
+    "sandboxed_mcp_call",
+    "sandboxed_mcp_tool",
 ]

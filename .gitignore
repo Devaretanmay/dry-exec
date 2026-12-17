@@ -4,5 +4,13 @@ __pycache__/
 *.egg-info/
 dist/
 .pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.venv/
+*.a
+*.o
 *.so
 *.dylib
+.coverage
+.dex_journal_*/
+.dex_stage_*/

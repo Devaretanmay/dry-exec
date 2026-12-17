@@ -2,7 +2,7 @@
 
 use crate::error::IsolationError;
 use bitflags::bitflags;
-use nix::sched::{unshare, CloneFlags};
+use nix::sched::{CloneFlags, unshare};
 use std::os::unix::io::{AsRawFd, FromRawFd, OwnedFd};
 
 /// `struct ifreq` is 40 bytes on 64-bit Linux: a 16-byte interface name plus a 24-byte union.

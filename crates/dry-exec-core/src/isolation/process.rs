@@ -1,16 +1,16 @@
 //! Ephemeral process execution layer and control plane synchronization boundary.
 
-use crate::delta::network::{bind_loopback_listener, NetworkBoundary, TransparentProxy};
+use crate::delta::network::{NetworkBoundary, TransparentProxy, bind_loopback_listener};
 use crate::error::{BoundaryExitStatus, IsolationError};
 use crate::isolation::landlock::apply_write_containment;
 use crate::isolation::mount::{
-    bind_mount_writable, mount_ephemeral_tmpfs, mount_sterile_proc, restrict_root_readonly,
-    set_mount_propagation_private, MountConfig,
+    MountConfig, bind_mount_writable, mount_ephemeral_tmpfs, mount_sterile_proc,
+    restrict_root_readonly, set_mount_propagation_private,
 };
-use crate::isolation::namespace::{bring_loopback_up, NamespaceFlags};
+use crate::isolation::namespace::{NamespaceFlags, bring_loopback_up};
 use crate::isolation::seccomp::SeccompFilter;
-use nix::sys::signal::{sigaction, SaFlags, SigAction, SigHandler, SigSet, Signal};
-use nix::sys::wait::{waitpid, WaitStatus};
+use nix::sys::signal::{SaFlags, SigAction, SigHandler, SigSet, Signal, sigaction};
+use nix::sys::wait::{WaitStatus, waitpid};
 use nix::unistd::Pid;
 use std::net::TcpListener;
 use std::os::unix::io::{AsRawFd, FromRawFd, IntoRawFd, OwnedFd, RawFd};

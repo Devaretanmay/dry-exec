@@ -134,6 +134,7 @@ async def test_macos_credential_paths_are_denied():
 @pytest.mark.asyncio
 async def test_macos_proxy_applies_simulated_egress_latency():
     import time
+
     from dry_exec import MockResponse
 
     env = Environment(

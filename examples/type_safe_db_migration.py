@@ -1,6 +1,7 @@
 """Production-ready example: Self-correcting database migration within an ephemeral execution boundary."""
 
 import asyncio
+
 from dry_exec import (
     Action,
     DryExecClient,

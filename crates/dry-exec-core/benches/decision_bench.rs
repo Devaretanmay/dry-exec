@@ -1,5 +1,5 @@
-use criterion::{criterion_group, criterion_main, BenchmarkId, Criterion};
-use dry_exec_core::decision::{evaluate, DeltaSummary, Environment};
+use criterion::{BenchmarkId, Criterion, criterion_group, criterion_main};
+use dry_exec_core::decision::{DeltaSummary, Environment, evaluate};
 use dry_exec_core::delta::{PageMutation, StateDelta};
 use std::hint::black_box;
 

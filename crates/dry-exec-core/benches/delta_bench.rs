@@ -1,7 +1,9 @@
 #[cfg(target_os = "linux")]
-use criterion::{black_box, criterion_group, criterion_main, BenchmarkId, Criterion};
+use criterion::{BenchmarkId, Criterion, criterion_group, criterion_main};
 #[cfg(target_os = "linux")]
 use dry_exec_core::delta::AnonymousMemoryRegion;
+#[cfg(target_os = "linux")]
+use std::hint::black_box;
 
 #[cfg(target_os = "linux")]
 fn bench_state_delta_memory(c: &mut Criterion) {

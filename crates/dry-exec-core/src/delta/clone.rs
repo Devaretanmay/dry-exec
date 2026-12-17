@@ -163,10 +163,12 @@ mod tests {
             fs::read(source.path().join("nested/file.txt")).expect("read source"),
             b"baseline"
         );
-        assert!(fs::symlink_metadata(clone.join("link"))
-            .expect("link metadata")
-            .file_type()
-            .is_symlink());
+        assert!(
+            fs::symlink_metadata(clone.join("link"))
+                .expect("link metadata")
+                .file_type()
+                .is_symlink()
+        );
     }
     #[test]
     fn clone_directory_rejects_overlapping_destination() {

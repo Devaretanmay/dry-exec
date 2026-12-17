@@ -315,9 +315,11 @@ mod tests {
 
         assert_eq!(receipt.choice, Choice::Violated);
         assert_eq!(receipt.noul_trigger, Noul::Escalate);
-        assert!(receipt
-            .reason
-            .contains("Detected 1 deferred execution hazard(s)"));
+        assert!(
+            receipt
+                .reason
+                .contains("Detected 1 deferred execution hazard(s)")
+        );
     }
 
     #[test]

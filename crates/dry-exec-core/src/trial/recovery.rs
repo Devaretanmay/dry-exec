@@ -221,17 +221,17 @@ impl TransactionJournal {
                 } => {
                     let target = workspace.join(rel_path);
                     let backup = self.dir.join(backup_name);
-                    if target_exists(&target) {
-                        if let Err(err) = remove_path_if_exists(&target) {
-                            errors.push(format!("replace {}: {err}", target.display()));
-                            continue;
-                        }
+                    if target_exists(&target)
+                        && let Err(err) = remove_path_if_exists(&target)
+                    {
+                        errors.push(format!("replace {}: {err}", target.display()));
+                        continue;
                     }
-                    if let Some(parent) = target.parent() {
-                        if let Err(err) = fs::create_dir_all(parent) {
-                            errors.push(format!("mkdir {}: {err}", parent.display()));
-                            continue;
-                        }
+                    if let Some(parent) = target.parent()
+                        && let Err(err) = fs::create_dir_all(parent)
+                    {
+                        errors.push(format!("mkdir {}: {err}", parent.display()));
+                        continue;
                     }
                     if target_exists(&backup) {
                         if let Err(err) = fs::rename(&backup, &target) {
@@ -352,7 +352,7 @@ fn decode_rel_path(hex_str: &str) -> Result<PathBuf, String> {
 
 fn hex_decode(hex: &str) -> Result<Vec<u8>, String> {
     let trimmed = hex.trim();
-    if trimmed.len() % 2 != 0 {
+    if !trimmed.len().is_multiple_of(2) {
         return Err("Odd-length hex string in journal".to_string());
     }
     let bytes = trimmed.as_bytes();

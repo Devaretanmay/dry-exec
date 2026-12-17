@@ -1,6 +1,6 @@
 //! Kernel page-table tracking parser utilizing /proc/[pid]/pagemap and soft-dirty flags.
 
-use crate::delta::memory::{read_process_memory, PAGE_SIZE};
+use crate::delta::memory::{PAGE_SIZE, read_process_memory};
 use crate::delta::types::{ByteDelta, PageMutation};
 use crate::error::DeltaError;
 use std::fs::File;

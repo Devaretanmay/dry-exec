@@ -1,11 +1,12 @@
 """Type-safe models representing deterministic state deltas in Python."""
 
-from enum import Enum
-from typing import Dict, List, Literal, Optional
+from enum import StrEnum
+from typing import Literal
+
 from pydantic import BaseModel, ConfigDict, Field
 
 
-class Choice(str, Enum):
+class Choice(StrEnum):
     """Categorical validation of a state delta against environment rules."""
 
     ALLOWED = "allowed"
@@ -13,7 +14,7 @@ class Choice(str, Enum):
     VIOLATED = "violated"
 
 
-class Noul(str, Enum):
+class Noul(StrEnum):
     """Escalation state routed from the System-One decision layer."""
 
     AUTO_COMMIT = "auto_commit"
@@ -56,7 +57,7 @@ class PageMutation(BaseModel):
 
     page_index: int = Field(description="Index of the 4KB memory page")
     page_address: int = Field(description="Virtual address of the page")
-    deltas: List[ByteDelta] = Field(
+    deltas: list[ByteDelta] = Field(
         default_factory=list, description="List of discrete byte mutations"
     )
 
@@ -70,28 +71,28 @@ class FsMutation(BaseModel):
         description="Classification: created, modified, or deleted"
     )
     path: str = Field(description="Relative path of the target inode")
-    mode: Optional[int] = Field(default=None, description="POSIX file mode")
-    size: Optional[int] = Field(default=None, description="File size in bytes")
-    deltas: List[ByteDelta] = Field(
+    mode: int | None = Field(default=None, description="POSIX file mode")
+    size: int | None = Field(default=None, description="File size in bytes")
+    deltas: list[ByteDelta] = Field(
         default_factory=list, description="Byte deltas for modified files"
     )
     is_deferred_execution_hazard: bool = Field(
         default=False,
         description="Whether the mutation targets persistent execution hooks outside the turn perimeter",
     )
-    original_size: Optional[int] = Field(
+    original_size: int | None = Field(
         default=None, description="Full pre-execution baseline size in bytes"
     )
-    mutated_size: Optional[int] = Field(
+    mutated_size: int | None = Field(
         default=None, description="Full post-execution mutated size in bytes"
     )
-    captured_original_bytes: Optional[int] = Field(
+    captured_original_bytes: int | None = Field(
         default=None, description="Captured prefix length for the baseline file"
     )
-    captured_mutated_bytes: Optional[int] = Field(
+    captured_mutated_bytes: int | None = Field(
         default=None, description="Captured prefix length for the mutated file"
     )
-    capture_complete: Optional[bool] = Field(
+    capture_complete: bool | None = Field(
         default=None,
         description="True when captured byte deltas contain complete file contents without truncation",
     )
@@ -99,10 +100,10 @@ class FsMutation(BaseModel):
         default=False,
         description="Whether captured byte deltas were truncated by max_capture_bytes",
     )
-    original_sha256: Optional[str] = Field(
+    original_sha256: str | None = Field(
         default=None, description="Hex-encoded SHA-256 digest of the baseline file"
     )
-    mutated_sha256: Optional[str] = Field(
+    mutated_sha256: str | None = Field(
         default=None, description="Hex-encoded SHA-256 digest of the mutated file"
     )
 
@@ -114,7 +115,7 @@ class InterceptedRequest(BaseModel):
 
     method: str = Field(description="HTTP request method")
     url: str = Field(description="Target request URL path")
-    headers: Dict[str, str] = Field(
+    headers: dict[str, str] = Field(
         default_factory=dict, description="Captured request headers"
     )
     request_body: bytes = Field(
@@ -133,15 +134,15 @@ class StateDelta(BaseModel):
 
     model_config = ConfigDict(frozen=True)
 
-    memory_mutations: List[PageMutation] = Field(
+    memory_mutations: list[PageMutation] = Field(
         default_factory=list,
         description="Isolated memory mutations grouped by virtual page",
     )
-    fs_mutations: List[FsMutation] = Field(
+    fs_mutations: list[FsMutation] = Field(
         default_factory=list,
         description="Ephemeral filesystem mutations recorded in tmpfs overlay",
     )
-    network_mutations: List[InterceptedRequest] = Field(
+    network_mutations: list[InterceptedRequest] = Field(
         default_factory=list,
         description="Outbound network mutations intercepted by the transparent proxy",
     )
@@ -166,7 +167,7 @@ class StateDelta(BaseModel):
         default=False, description="Whether captured stderr was bounded and truncated"
     )
     exit_code: int = Field(default=0, description="Isolated action exit status")
-    decision: Optional[DecisionReceipt] = Field(
+    decision: DecisionReceipt | None = Field(
         default=None,
         description="System-One decision receipt routed from the execution layer",
     )

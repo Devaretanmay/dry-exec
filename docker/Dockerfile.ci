@@ -1,13 +1,14 @@
 # Containerized verification runtime environment for dry-exec Linux kernel primitives and Python SDK
-FROM rust:1.85-bookworm
+FROM rust:1-trixie
 
 WORKDIR /workspace
 
-# Install kernel diagnostic utilities, Python 3, and virtual environment tooling
-RUN apt-get update && apt-get install -y \
+# Install kernel diagnostic utilities, C/C++ build tools, Python 3, and virtual environment tooling
+RUN apt-get update && apt-get install -y --no-install-recommends \
     build-essential \
     strace \
     libcap-dev \
+    pkg-config \
     python3 \
     python3-pip \
     python3-venv \

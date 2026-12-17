@@ -1,13 +1,13 @@
 //! Size-aware, ABI-versioned C configuration structs and host capability probing.
 
-use crate::error::{write_error_out, DryexecError, DryexecStatus};
+use crate::error::{DryexecError, DryexecStatus, write_error_out};
+use dry_exec_core::MAX_DIFF_CAPTURE_BYTES;
 use dry_exec_core::delta::{MockResponse, NetworkMockSchema};
 use dry_exec_core::trial::{
-    probe_capabilities, ResourceLimits, SecurityLevel, TrialConfig, DEFAULT_AUTO_COMMIT_THRESHOLD,
-    DEFAULT_MAX_MUTATED_BYTES, DEFAULT_MAX_NETWORK_CALLS, DEFAULT_STDIO_CAPTURE_BYTES,
-    DEFAULT_TIMEOUT_MS,
+    DEFAULT_AUTO_COMMIT_THRESHOLD, DEFAULT_MAX_MUTATED_BYTES, DEFAULT_MAX_NETWORK_CALLS,
+    DEFAULT_STDIO_CAPTURE_BYTES, DEFAULT_TIMEOUT_MS, ResourceLimits, SecurityLevel, TrialConfig,
+    probe_capabilities,
 };
-use dry_exec_core::MAX_DIFF_CAPTURE_BYTES;
 use std::collections::HashMap;
 use std::ffi::CStr;
 use std::os::raw::c_char;
@@ -143,7 +143,7 @@ fn default_options() -> DryexecTrialOptions {
 /// Initialize a `DryexecTrialOptions` buffer (or legacy v1 prefix) with calibrated defaults.
 ///
 /// Preserves the `0.5` risk threshold, `30_000ms` timeout, and bounded `1 MiB` stdio limits.
-#[no_mangle]
+#[unsafe(no_mangle)]
 pub extern "C" fn dryexec_trial_options_init(
     opts: *mut DryexecTrialOptions,
     struct_size: usize,
@@ -169,7 +169,7 @@ pub extern "C" fn dryexec_trial_options_init(
 }
 
 /// Probe native host isolation capabilities.
-#[no_mangle]
+#[unsafe(no_mangle)]
 pub extern "C" fn dryexec_capabilities() -> DryexecCapabilities {
     let caps = probe_capabilities();
     DryexecCapabilities {

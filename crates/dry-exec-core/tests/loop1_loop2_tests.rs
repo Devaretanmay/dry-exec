@@ -2,13 +2,13 @@
 #![cfg(target_os = "linux")]
 
 use dry_exec_core::delta::{
-    scan_dirty_pages, AnonymousMemoryRegion, DeltaCoordinator, MockResponse, NetworkBoundary,
-    NetworkMockSchema, TransparentProxy,
+    AnonymousMemoryRegion, DeltaCoordinator, MockResponse, NetworkBoundary, NetworkMockSchema,
+    TransparentProxy, scan_dirty_pages,
 };
 use dry_exec_core::error::BoundaryExitStatus;
 use dry_exec_core::isolation::{
-    execute_isolated_process, execute_isolated_process_with_inspection, MountConfig,
-    NamespaceFlags, ProcessBoundaryConfig, SeccompFilter, SyscallAction,
+    MountConfig, NamespaceFlags, ProcessBoundaryConfig, SeccompFilter, SyscallAction,
+    execute_isolated_process, execute_isolated_process_with_inspection,
 };
 use std::time::Instant;
 

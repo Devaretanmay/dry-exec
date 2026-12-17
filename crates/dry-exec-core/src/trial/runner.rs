@@ -2,9 +2,9 @@
 
 use crate::decision::evaluate;
 use crate::delta::digest::sha256_file;
-use crate::delta::{clone_directory, DeltaCoordinator, FsMutation, FsSnapshot, StateDelta};
+use crate::delta::{DeltaCoordinator, FsMutation, FsSnapshot, StateDelta, clone_directory};
 use crate::error::BoundaryExitStatus;
-use crate::trial::config::{probe_capabilities, SecurityLevel, TrialConfig};
+use crate::trial::config::{SecurityLevel, TrialConfig, probe_capabilities};
 use crate::trial::lifecycle::{TrialError, TrialHandle};
 use std::collections::HashMap;
 use std::fs;
@@ -90,10 +90,9 @@ pub fn run_workspace_trial(config: &TrialConfig) -> Result<TrialHandle, TrialErr
                 if fs::symlink_metadata(&full)
                     .map(|m| m.file_type().is_file())
                     .unwrap_or(false)
+                    && let Ok(digest) = sha256_file(&full)
                 {
-                    if let Ok(digest) = sha256_file(&full) {
-                        baseline_hashes.insert(path.clone(), digest);
-                    }
+                    baseline_hashes.insert(path.clone(), digest);
                 }
             }
         }
@@ -153,8 +152,8 @@ fn execute_isolated_on_platform(
     ephemeral_dir: &Path,
 ) -> Result<StateDelta, TrialError> {
     use crate::isolation::{
-        execute_macos_command_with_limits, validate_macos_writable_root, MacosCommandLimits,
-        SeatbeltConfig,
+        MacosCommandLimits, SeatbeltConfig, execute_macos_command_with_limits,
+        validate_macos_writable_root,
     };
 
     let scratch_canonical = validate_macos_writable_root(scratch_dir, false)
@@ -289,8 +288,8 @@ fn execute_isolated_on_platform(
 ) -> Result<StateDelta, TrialError> {
     use crate::delta::{AnonymousMemoryRegion, NetworkBoundary, TransparentProxy};
     use crate::isolation::{
-        execute_isolated_process_with_inspection, landlock_supported, MountConfig, NamespaceFlags,
-        ProcessBoundaryConfig, SeccompFilter, SyscallAction,
+        MountConfig, NamespaceFlags, ProcessBoundaryConfig, SeccompFilter, SyscallAction,
+        execute_isolated_process_with_inspection, landlock_supported,
     };
     use std::io::Write;
     use std::os::unix::io::{AsRawFd, FromRawFd};

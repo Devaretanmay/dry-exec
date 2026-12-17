@@ -3,9 +3,9 @@
 use dry_exec_core::decision::{Choice, DecisionReceipt, Noul, Score};
 use dry_exec_core::delta::{FsMutation, FsSnapshot};
 use dry_exec_core::trial::{
-    authorize_commit, find_active_journals, recover_workspace_journals, run_workspace_trial,
-    CommitAuthorization, CommitFaultStage, CommitHook, ResourceLimits, SecurityLevel, TrialConfig,
-    TrialError, TrialState, DEFAULT_AUTO_COMMIT_THRESHOLD,
+    CommitAuthorization, CommitFaultStage, CommitHook, DEFAULT_AUTO_COMMIT_THRESHOLD,
+    ResourceLimits, SecurityLevel, TrialConfig, TrialError, TrialState, authorize_commit,
+    find_active_journals, recover_workspace_journals, run_workspace_trial,
 };
 use std::fs;
 use std::sync::{Arc, Barrier};
@@ -48,11 +48,13 @@ fn authorize_commit_enforces_decision_matrix() {
         authorize_commit(Some(&allowed_escalate), CommitAuthorization::Normal),
         Err(TrialError::EscalationRequired(_))
     ));
-    assert!(authorize_commit(
-        Some(&allowed_escalate),
-        CommitAuthorization::ApproveEscalated
-    )
-    .is_ok());
+    assert!(
+        authorize_commit(
+            Some(&allowed_escalate),
+            CommitAuthorization::ApproveEscalated
+        )
+        .is_ok()
+    );
 
     for bad_choice in [Choice::Blocked, Choice::Violated] {
         let bad_receipt = DecisionReceipt {
@@ -339,18 +341,17 @@ fn reports_large_file_truncation_with_complete_digests_and_commits_full_bytes() 
             deltas,
             capture,
         } = m
+            && path == std::path::Path::new("large.bin")
         {
-            if path == std::path::Path::new("large.bin") {
-                found = true;
-                assert_eq!(capture.original_size, 16 * 1024);
-                assert_eq!(capture.mutated_size, 16 * 1024);
-                assert_eq!(capture.captured_original_bytes, 1024);
-                assert_eq!(capture.captured_mutated_bytes, 1024);
-                assert!(capture.truncated);
-                assert!(!capture.capture_complete);
-                assert_eq!(deltas[0].original, deltas[0].mutated);
-                assert_ne!(capture.original_sha256, capture.mutated_sha256);
-            }
+            found = true;
+            assert_eq!(capture.original_size, 16 * 1024);
+            assert_eq!(capture.mutated_size, 16 * 1024);
+            assert_eq!(capture.captured_original_bytes, 1024);
+            assert_eq!(capture.captured_mutated_bytes, 1024);
+            assert!(capture.truncated);
+            assert!(!capture.capture_complete);
+            assert_eq!(deltas[0].original, deltas[0].mutated);
+            assert_ne!(capture.original_sha256, capture.mutated_sha256);
         }
     }
     assert!(found);

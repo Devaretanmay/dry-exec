@@ -1,11 +1,12 @@
 """Cross-language behavioral parity tests proving C (libdryexec) and Python (dry_exec) share one engine."""
 
+import asyncio
 import json
 import os
-from pathlib import Path
 import shutil
 import subprocess
 import sys
+from pathlib import Path
 
 import pytest
 
@@ -206,7 +207,8 @@ async def test_c_and_python_produce_equivalent_workspace_deltas_and_commits(
     ]
 
     c_json_path = tmp_path / "c_result.json"
-    subprocess.run(
+    await asyncio.to_thread(
+        subprocess.run,
         [str(bin_path), str(ws_c), "commit", str(c_json_path), *cmd],
         check=True,
     )
@@ -294,7 +296,7 @@ async def test_python_native_trial_rejects_stale_workspace_conflict(tmp_path: Pa
     # Simulate concurrent external write before commit
     (ws / "state.txt").write_text("extval", encoding="utf-8")
 
-    with pytest.raises(RuntimeError, match="changed|conflict|since trial"):
+    with pytest.raises(RuntimeError, match=r"changed|conflict|since trial"):
         await trial.commit()
 
     assert (ws / "state.txt").read_text() == "extval"

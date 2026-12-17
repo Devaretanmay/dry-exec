@@ -10,15 +10,15 @@ pub mod inspection;
 pub mod options;
 
 pub use error::{
-    dryexec_error_code, dryexec_error_free, dryexec_error_instruction_pointer,
-    dryexec_error_message, dryexec_error_recovery_journal_path, dryexec_error_syscall_nr,
-    DryexecError, DryexecStatus,
+    DryexecError, DryexecStatus, dryexec_error_code, dryexec_error_free,
+    dryexec_error_instruction_pointer, dryexec_error_message, dryexec_error_recovery_journal_path,
+    dryexec_error_syscall_nr,
 };
 pub use handles::{
-    dryexec_recover_workspace_journals, dryexec_string_free, dryexec_trial_commit,
-    dryexec_trial_free, dryexec_trial_recovery_journal_path, dryexec_trial_rollback,
-    dryexec_trial_run, dryexec_trial_state, DryexecChoice, DryexecCommitAuthorization,
-    DryexecFsMutationKind, DryexecNoul, DryexecTrial, DryexecTrialState,
+    DryexecChoice, DryexecCommitAuthorization, DryexecFsMutationKind, DryexecNoul, DryexecTrial,
+    DryexecTrialState, dryexec_recover_workspace_journals, dryexec_string_free,
+    dryexec_trial_commit, dryexec_trial_free, dryexec_trial_recovery_journal_path,
+    dryexec_trial_rollback, dryexec_trial_run, dryexec_trial_state,
 };
 pub use inspection::{
     dryexec_trial_decision_choice, dryexec_trial_decision_noul, dryexec_trial_decision_reason,
@@ -39,20 +39,20 @@ pub use inspection::{
     dryexec_trial_total_bytes_mutated,
 };
 pub use options::{
-    dryexec_capabilities, dryexec_trial_options_init, DryexecCapabilities, DryexecMockEndpoint,
-    DryexecSecurityLevel, DryexecTrialOptions, DRYEXEC_ABI_VERSION, DRYEXEC_EXPERIMENTAL_ABI,
+    DRYEXEC_ABI_VERSION, DRYEXEC_EXPERIMENTAL_ABI, DryexecCapabilities, DryexecMockEndpoint,
+    DryexecSecurityLevel, DryexecTrialOptions, dryexec_capabilities, dryexec_trial_options_init,
 };
 
 use std::os::raw::c_char;
 
 /// Static NUL-terminated crate version string.
-#[no_mangle]
+#[unsafe(no_mangle)]
 pub extern "C" fn dryexec_version() -> *const c_char {
     c"0.1.0".as_ptr()
 }
 
 /// Return the compiled `DRYEXEC_ABI_VERSION`.
-#[no_mangle]
+#[unsafe(no_mangle)]
 pub extern "C" fn dryexec_abi_version() -> u32 {
     DRYEXEC_ABI_VERSION
 }

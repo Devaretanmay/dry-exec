@@ -1,10 +1,10 @@
 //! Journaled workspace commit engine with stale-workspace conflict detection and crash recovery.
 
-use crate::delta::digest::{hex_encode, sha256_file, Sha256};
+use crate::delta::digest::{Sha256, hex_encode, sha256_file};
 use crate::delta::{FsMutation, FsSnapshot};
 use crate::trial::lifecycle::TrialError;
 use crate::trial::recovery::{
-    find_active_journals, fsync_dir, JournalEntry, JournalStatus, TransactionJournal,
+    JournalEntry, JournalStatus, TransactionJournal, find_active_journals, fsync_dir,
 };
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs;
@@ -281,15 +281,15 @@ pub(crate) fn apply_workspace_commit(
             Ok(())
         }
         Err(reason) => {
-            if let Some(hook) = fault_hook {
-                if let Err(inject_err) = hook(&CommitFaultStage::BeforeRestore) {
-                    let _ = journal.set_status(JournalStatus::RecoveryNeeded);
-                    return Err(TrialError::CommitFailed {
-                        reason: format!("{reason} (recovery aborted by hook: {inject_err})"),
-                        recovery_needed: true,
-                        journal_path: Some(journal.dir.clone()),
-                    });
-                }
+            if let Some(hook) = fault_hook
+                && let Err(inject_err) = hook(&CommitFaultStage::BeforeRestore)
+            {
+                let _ = journal.set_status(JournalStatus::RecoveryNeeded);
+                return Err(TrialError::CommitFailed {
+                    reason: format!("{reason} (recovery aborted by hook: {inject_err})"),
+                    recovery_needed: true,
+                    journal_path: Some(journal.dir.clone()),
+                });
             }
             match journal.restore_and_cleanup(&ws) {
                 Ok(()) => Err(TrialError::CommitFailed {

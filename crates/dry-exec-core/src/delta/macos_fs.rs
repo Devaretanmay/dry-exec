@@ -7,9 +7,9 @@ use std::fs;
 use std::os::unix::ffi::OsStrExt;
 use std::path::Path;
 
-extern "C" {
+unsafe extern "C" {
     pub fn clonefile(src: *const libc::c_char, dst: *const libc::c_char, flags: u32)
-        -> libc::c_int;
+    -> libc::c_int;
 }
 
 pub const CLONE_NOFOLLOW: u32 = 0x0001;
@@ -122,10 +122,12 @@ mod tests {
         std::os::unix::fs::symlink("missing", src.path().join("dangling_link")).unwrap();
         recursive_clone_or_copy(src.path(), dst.path()).unwrap();
         for name in ["directory_link", "dangling_link"] {
-            assert!(fs::symlink_metadata(dst.path().join(name))
-                .unwrap()
-                .file_type()
-                .is_symlink());
+            assert!(
+                fs::symlink_metadata(dst.path().join(name))
+                    .unwrap()
+                    .file_type()
+                    .is_symlink()
+            );
             assert_eq!(
                 fs::read_link(src.path().join(name)).unwrap(),
                 fs::read_link(dst.path().join(name)).unwrap()

@@ -2,7 +2,7 @@
 
 use crate::decision::{Choice, DecisionReceipt, Noul};
 use crate::delta::{FsSnapshot, StateDelta};
-use crate::trial::commit::{apply_workspace_commit, CommitHook};
+use crate::trial::commit::{CommitHook, apply_workspace_commit};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;

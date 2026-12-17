@@ -1,0 +1,10 @@
+prefix=@PREFIX@
+libdir=${prefix}/lib
+includedir=${prefix}/include
+
+Name: libdryexec
+Description: Deterministic ephemeral workspace trial C99 library backed by dry-exec-core
+Version: 0.1.0
+Libs: -L${libdir} -ldryexec
+Libs.private: -lpthread -ldl -lm
+Cflags: -I${includedir}

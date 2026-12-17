@@ -1,7 +1,8 @@
 """Verification suite for Trial primitive, MCP adapter, deferred execution hazards, and credential masking."""
 
-from pathlib import Path
 import tempfile
+from pathlib import Path
+
 import pytest
 
 from dry_exec import (

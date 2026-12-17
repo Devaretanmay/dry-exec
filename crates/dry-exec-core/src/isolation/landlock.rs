@@ -49,11 +49,7 @@ pub fn landlock_abi() -> Option<u8> {
             LANDLOCK_CREATE_RULESET_VERSION,
         )
     };
-    if ret < 0 {
-        None
-    } else {
-        Some(ret as u8)
-    }
+    if ret < 0 { None } else { Some(ret as u8) }
 }
 
 /// Whether the kernel supports the Landlock filesystem boundary.

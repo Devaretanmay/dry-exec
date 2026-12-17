@@ -1,7 +1,12 @@
 """Containerized verification suite for Loop 3 and Loop 4: Type-Safe Python SDK, FFI Bridge, & Proxy."""
 
+# SYS_socket constant on Linux (x86_64: 41, aarch64: 198)
+import platform
+import sys
 from unittest.mock import MagicMock
+
 import pytest
+
 from dry_exec import (
     Action,
     DryExecClient,
@@ -11,10 +16,6 @@ from dry_exec import (
     StateDelta,
     SyscallBoundaryError,
 )
-
-# SYS_socket constant on Linux (x86_64: 41, aarch64: 198)
-import platform
-import sys
 
 SYS_SOCKET_NR = 41 if platform.machine() == "x86_64" else 198
 

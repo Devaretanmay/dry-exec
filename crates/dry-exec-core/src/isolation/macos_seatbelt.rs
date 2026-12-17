@@ -4,7 +4,7 @@ use crate::error::IsolationError;
 use std::ffi::{CStr, CString};
 use std::path::{Component, Path, PathBuf};
 
-extern "C" {
+unsafe extern "C" {
     fn sandbox_init(
         profile: *const libc::c_char,
         flags: u64,

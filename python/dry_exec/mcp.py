@@ -5,16 +5,19 @@ kernel-isolated boundary, returning deterministic state deltas, decision receipt
 safe tool execution outputs. Zero external runtime dependencies required.
 """
 
+import asyncio
 import functools
 import inspect
 import json
 import os
-from pathlib import Path
-import sys
 import stat
+import sys
 import tempfile
-from typing import Any, Callable, Optional
 import uuid
+from collections.abc import Callable
+from pathlib import Path
+from typing import Any
+
 from pydantic import BaseModel, ConfigDict, Field
 
 from dry_exec._callable import (
@@ -23,7 +26,6 @@ from dry_exec._callable import (
     validate_literal_args,
     write_temp_script,
 )
-
 from dry_exec.client import DryExecClient
 from dry_exec.decision import enforce_escalation
 from dry_exec.models import DecisionReceipt, StateDelta
@@ -39,7 +41,7 @@ class SandboxedToolResult(BaseModel):
     delta: StateDelta = Field(
         description="Deterministic state delta captured during execution"
     )
-    decision: Optional[DecisionReceipt] = Field(
+    decision: DecisionReceipt | None = Field(
         default=None, description="System-One decision receipt"
     )
     committed: bool = Field(
@@ -81,10 +83,10 @@ if __name__ == "__main__":
 async def sandboxed_mcp_call(
     tool_fn: Callable,
     *args: Any,
-    environment: Optional[Environment] = None,
-    workspace_dir: Optional[str] = None,
+    environment: Environment | None = None,
+    workspace_dir: str | None = None,
     auto_commit: bool = False,
-    client: Optional[DryExecClient] = None,
+    client: DryExecClient | None = None,
     **kwargs: Any,
 ) -> SandboxedToolResult:
     """Invokes a tool function inside an ephemeral trial boundary.
@@ -181,16 +183,16 @@ async def sandboxed_mcp_call(
         if trial is not None and not trial.is_committed:
             await trial.rollback()
         if script_path:
-            Path(script_path).unlink(missing_ok=True)
+            await asyncio.to_thread(Path(script_path).unlink, missing_ok=True)
 
 
 def sandboxed_mcp_tool(
-    func: Optional[Callable] = None,
+    func: Callable | None = None,
     *,
-    environment: Optional[Environment] = None,
-    workspace_dir: Optional[str] = None,
+    environment: Environment | None = None,
+    workspace_dir: str | None = None,
     auto_commit: bool = False,
-    client: Optional[DryExecClient] = None,
+    client: DryExecClient | None = None,
 ):
     """Decorator wrapping an MCP tool function in an ephemeral kernel isolation trial."""
 

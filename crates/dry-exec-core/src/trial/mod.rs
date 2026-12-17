@@ -8,12 +8,12 @@ pub mod runner;
 
 pub use commit::{CommitFaultStage, CommitHook};
 pub use config::{
-    probe_capabilities, HostCapabilities, ResourceLimits, SecurityLevel, TrialConfig,
     DEFAULT_AUTO_COMMIT_THRESHOLD, DEFAULT_MAX_MUTATED_BYTES, DEFAULT_MAX_NETWORK_CALLS,
     DEFAULT_STDIO_CAPTURE_BYTES, DEFAULT_TIMEOUT_MS, DEFAULT_TRACKED_MEMORY_BYTES,
+    HostCapabilities, ResourceLimits, SecurityLevel, TrialConfig, probe_capabilities,
 };
-pub use lifecycle::{authorize_commit, CommitAuthorization, TrialError, TrialHandle, TrialState};
+pub use lifecycle::{CommitAuthorization, TrialError, TrialHandle, TrialState, authorize_commit};
 pub use recovery::{
-    find_active_journals, recover_workspace_journals, JournalStatus, TransactionJournal,
+    JournalStatus, TransactionJournal, find_active_journals, recover_workspace_journals,
 };
 pub use runner::run_workspace_trial;
