@@ -274,13 +274,13 @@ mod tests {
 
     #[test]
     fn excessive_allowlist_rules_return_error_instead_of_truncating_jump_offsets() {
-        let mut filter = SeccompFilter::new(SyscallAction::Errno(libc::EPERM));
+        let mut filter = SeccompFilter::new(SyscallAction::Errno(libc::EPERM as u16));
         for nr in 0..=i64::from(u8::MAX) {
             filter = filter.allow(nr);
         }
         assert!(filter.try_compile_bpf().is_err());
 
-        let valid = SeccompFilter::new(SyscallAction::Errno(libc::EPERM))
+        let valid = SeccompFilter::new(SyscallAction::Errno(libc::EPERM as u16))
             .allow(libc::SYS_read)
             .allow(libc::SYS_write);
         let prog = valid.try_compile_bpf().expect("2 allowed syscalls compile");
