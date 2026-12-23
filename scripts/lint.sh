@@ -22,12 +22,17 @@ echo "==> Auditing codebase for prohibited terms..."
 # Keep rule strings assembled so scripts/lint.sh does not flag its own definition if scanned.
 PATTERN=$(printf '%s|%s|%s|%s|%s|%s|%s' "pol""icy" "guard""ian" "guard""rails" "shie""ld" "anti""virus" "sl""op" "safety""-first")
 if grep -riE --binary-files=without-match "\b($PATTERN)\b" \
-    crates/ include/ python/ docs/ tests/ examples/ docker/ scripts/ README.md CONTRIBUTING.md SECURITY.md CLAUDE.md .github/ Cargo.toml pyproject.toml 2>/dev/null \
+    crates/ include/ python/ docs/ tests/ examples/ docker/ scripts/ map/ AGENTS.md CLAUDE.md GEMINI.md README.md CONTRIBUTING.md SECURITY.md .github/ Cargo.toml pyproject.toml 2>/dev/null \
     | grep -v 'badge.svg' \
     | grep -v 'asyncio\.shie'"ld" \
     | grep -v '^scripts/lint\.sh:'; then
     echo "[ERROR] Prohibited terminology detected in codebase."
     exit 1
+fi
+
+if command -v python3 >/dev/null 2>&1; then
+    echo "==> Verifying ICM map links and input paths..."
+    python3 -I map/_tools/links.py .
 fi
 
 echo "==> All linting and linguistic checks passed."
