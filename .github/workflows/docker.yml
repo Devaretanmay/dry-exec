@@ -1,0 +1,33 @@
+name: Docker harness
+
+on:
+  workflow_call:
+  push:
+    branches: [main]
+    paths:
+      - docker/**
+      - .dockerignore
+      - tests/container/**
+      - .github/workflows/docker.yml
+      - .github/workflows/release.yml
+  pull_request:
+    branches: [main]
+    paths:
+      - docker/**
+      - .dockerignore
+      - tests/container/**
+      - .github/workflows/docker.yml
+      - .github/workflows/release.yml
+
+concurrency:
+  group: ${{ github.workflow }}-docker-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  docker-harness-build:
+    name: Docker CI Image Build Check
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7.0.1
+      - name: Verify docker/Dockerfile.ci builds cleanly
+        run: ./docker/build.sh

@@ -63,6 +63,15 @@ To keep engineering precision high and avoid ambiguous abstractions, all code, d
 
 ## Pull request guidelines
 
+CI runs Python lint/types, Linux Rust/shell lint, Linux execution tests, and
+macOS lint/execution tests. The execution jobs also verify the C/C++ interface.
+The Docker harness build runs when `docker/`, `tests/container/`, `.dockerignore`,
+or its workflow and release workflow change, and always runs for release verification.
+CI uses `./scripts/lint.sh --skip-cargo-check` because Clippy already checks
+compilation. The default local command still includes `cargo check`.
+Header consistency remains in repository lint and both standalone C checks so
+each C verification command can run independently.
+
 1. **Deterministic verification**: Every pull request must pass the automated CI workflows (`ci.yml`, `lint.yml`), including strict C99/C++17 compilation and `cbindgen` header sync.
 2. **Clean test teardown**: All tests mutating disk, sockets, or memory must clean up temporary resources (`tempfile::tempdir`, `tmp_path`, or explicit directory teardown) with no hardcoded shared `/tmp` state.
 3. **Precision compliance**: Avoid vague non-technical abstractions; adhere strictly to kernel isolation and type-safe invariants.

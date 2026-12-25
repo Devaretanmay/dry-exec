@@ -7,8 +7,19 @@ cd "$ROOT"
 echo "==> Running Rust formatting check..."
 cargo fmt --all -- --check
 
-echo "==> Running Cargo check..."
-cargo check --workspace --tests
+case "${1:-}" in
+    "")
+        echo "==> Running Cargo check..."
+        cargo check --workspace --tests
+        ;;
+    --skip-cargo-check)
+        # CI already compiles these targets with Clippy.
+        ;;
+    *)
+        echo "Usage: $0 [--skip-cargo-check]" >&2
+        exit 2
+        ;;
+esac
 
 if ! command -v cbindgen >/dev/null 2>&1; then
     echo "ERROR: cbindgen is required to verify include/dryexec.h drift. Install: cargo install --locked cbindgen"

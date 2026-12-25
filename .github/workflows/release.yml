@@ -10,6 +10,10 @@ permissions:
   contents: read
 
 jobs:
+  docker:
+    name: Verify Docker harness
+    uses: ./.github/workflows/docker.yml
+
   verify:
     name: Verify release candidate
     uses: ./.github/workflows/ci.yml
@@ -19,7 +23,7 @@ jobs:
     uses: ./.github/workflows/lint.yml
 
   build-wheels:
-    needs: [verify, lint]
+    needs: [verify, lint, docker]
     name: Build ${{ matrix.platform }} Wheels
     runs-on: ${{ matrix.runner }}
     strategy:
@@ -60,7 +64,7 @@ jobs:
           path: dist/*
 
   build-c-artifacts:
-    needs: [verify, lint]
+    needs: [verify, lint, docker]
     name: Build ${{ matrix.platform }} libdryexec Archive
     runs-on: ${{ matrix.runner }}
     strategy:
