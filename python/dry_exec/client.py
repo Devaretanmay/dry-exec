@@ -678,8 +678,8 @@ class DryExecClient:
         tuple[int, int, float],
         list[str] | None,
     ]:
-        self._assert_security_level(environment)
         environment.validate_action(action)
+        self._assert_security_level(environment)
         return (
             action.model_dump_json(),
             self._build_mock_endpoint_tuples(environment),

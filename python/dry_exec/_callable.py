@@ -108,7 +108,7 @@ def build_callable_script(
             'if __name__ == "__main__":\n'
             "    asyncio.run(_dex_entry())\n"
         )
-    imports = "import asyncio\n"
+    imports = "import asyncio\nimport inspect\nimport os\nimport sys\nfrom pathlib import Path\n"
     if result_file_name is not None:
         imports += "import json\n"
     return f"{imports}{source}\n\n{body}"

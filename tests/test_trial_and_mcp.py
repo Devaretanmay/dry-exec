@@ -237,10 +237,10 @@ async def test_deferred_execution_hazard_detection(tmp_path):
             for m in trial.delta.fs_mutations
         )
 
-    assert trial.delta.decision is not None
-    assert trial.delta.decision.choice == Choice.VIOLATED
-    with pytest.raises(DecisionEscalationError):
-        await trial.commit(force=True)
+        assert trial.delta.decision is not None
+        assert trial.delta.decision.choice == Choice.VIOLATED
+        with pytest.raises(DecisionEscalationError):
+            await trial.commit(force=True)
 
 
 @pytest.mark.asyncio

@@ -6,7 +6,17 @@ from pathlib import Path
 
 import pytest
 
-from dry_exec import Action, DryExecClient, Environment, FsMutation, StateDelta, Trial
+from dry_exec import (
+    Action,
+    Choice,
+    DecisionReceipt,
+    DryExecClient,
+    Environment,
+    FsMutation,
+    Noul,
+    StateDelta,
+    Trial,
+)
 from dry_exec.mcp import sandboxed_mcp_call
 
 
@@ -58,6 +68,27 @@ def test_mcp_runner_handles_multiline_decorators(tmp_path):
     assert json.loads((tmp_path / "result.json").read_text()) == {"executed": True}
 
 
+def test_mcp_runner_preserves_path_import(tmp_path):
+    import json
+    import subprocess
+    import sys
+
+    from dry_exec.mcp import _prepare_tool_script
+
+    def tool():
+        Path("value").write_text("written")
+        return {"written": True}
+
+    script = tmp_path / "runner.py"
+    script.write_text(_prepare_tool_script(tool, (), {}, "result.json"))
+    result = subprocess.run(
+        [sys.executable, str(script)], cwd=tmp_path, capture_output=True, timeout=10
+    )
+    assert result.returncode == 0, result.stderr
+    assert (tmp_path / "value").read_text() == "written"
+    assert json.loads((tmp_path / "result.json").read_text()) == {"written": True}
+
+
 @pytest.mark.asyncio
 async def test_commit_cancellation_waits_for_workspace_writer(tmp_path, monkeypatch):
     workspace = tmp_path / "workspace"
@@ -70,6 +101,12 @@ async def test_commit_cancellation_waits_for_workspace_writer(tmp_path, monkeypa
             total_bytes_mutated=3,
             duration_nanos=0,
             fs_mutations=[FsMutation(mutation_type="created", path="value")],
+            decision=DecisionReceipt(
+                choice=Choice.ALLOWED,
+                risk_score=0.0,
+                noul_trigger=Noul.AUTO_COMMIT,
+                reason="Approved test write",
+            ),
         ),
         Environment(),
         Action(action_id="cancel", target_resource="file", mutation_type="write"),
@@ -274,6 +311,12 @@ async def test_failed_commit_restoration_keeps_recovery_backup(tmp_path, monkeyp
             total_bytes_mutated=7,
             duration_nanos=0,
             fs_mutations=[FsMutation(mutation_type="modified", path="state")],
+            decision=DecisionReceipt(
+                choice=Choice.ALLOWED,
+                risk_score=0.0,
+                noul_trigger=Noul.AUTO_COMMIT,
+                reason="Approved test write",
+            ),
         ),
         Environment(),
         Action(action_id="restore", target_resource="file", mutation_type="write"),

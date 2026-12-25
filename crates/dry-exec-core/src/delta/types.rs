@@ -141,6 +141,14 @@ impl FsMutation {
             );
         }
 
+        if matches!(file_lower, "makefile" | "gnumakefile") {
+            return finding(
+                "build_hook",
+                "high",
+                "Make definitions execute commands when the host runs a later build",
+            );
+        }
+
         if matches!(file_lower, "sitecustomize.py" | "usercustomize.py")
             || file_lower.ends_with(".pth")
         {
@@ -371,6 +379,15 @@ mod tests {
             size: 120,
         };
         assert!(hook_mutation.is_deferred_execution_hazard());
+
+        for path in ["Makefile", "nested/makefile", "GNUmakefile"] {
+            let mutation = FsMutation::Created {
+                path: PathBuf::from(path),
+                mode: 0o644,
+                size: 5,
+            };
+            assert!(mutation.is_deferred_execution_hazard());
+        }
 
         let bashrc_mutation = FsMutation::Modified {
             path: PathBuf::from("/home/user/.bashrc"),

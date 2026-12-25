@@ -210,6 +210,7 @@ async def test_mock_response_latency_and_jitter_forwarded_to_ffi():
     assert default_mock.jitter_ms == 0
 
     mock_ffi = MagicMock()
+    mock_ffi.isolation_capabilities.return_value = (True, False)
     mock_ffi.execute_isolated_action.return_value = {
         "total_bytes_mutated": 0,
         "schema_breaches": 0,
