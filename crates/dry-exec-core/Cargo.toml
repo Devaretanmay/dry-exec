@@ -29,6 +29,10 @@ nix = { version = "0.32", features = ["process", "sched", "signal", "mount"] }
 criterion = { version = "0.8", features = ["html_reports"] }
 proptest = "1"
 
+[[bin]]
+name = "dry-exec"
+path = "src/main.rs"
+
 [[bench]]
 name = "delta_bench"
 harness = false

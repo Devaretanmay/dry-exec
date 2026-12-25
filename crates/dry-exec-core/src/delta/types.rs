@@ -1,6 +1,16 @@
 //! Type-safe data structures representing deterministic state deltas.
 
+use crate::delta::digest::{Sha256, hex_encode};
 use std::path::PathBuf;
+
+/// Structured post-turn trust-handoff risk finding attached to a filesystem mutation.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TrustHandoffFinding {
+    pub path: PathBuf,
+    pub category: &'static str,
+    pub severity: &'static str,
+    pub rationale: &'static str,
+}
 
 /// Discrete byte delta within an isolated memory page or ephemeral file.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -79,37 +89,142 @@ impl FsMutation {
     }
 
     /// Identifies whether the mutation targets persistent execution hooks outside the turn perimeter.
-    ///
-    /// Detects mutations targeting `.git/hooks/*`, shell initialization files (`.bashrc`,
-    /// `.zshrc`, `.profile`), Python site hooks (`*.pth`, `sitecustomize.py`), and virtualenv
-    /// activation scripts that would trigger post-turn execution outside the isolated boundary.
     pub fn is_deferred_execution_hazard(&self) -> bool {
+        self.trust_handoff_finding().is_some()
+    }
+
+    /// Classify a mutation as a post-turn trust-handoff risk if unsandboxed tools execute it later.
+    pub fn trust_handoff_finding(&self) -> Option<TrustHandoffFinding> {
         let path = self.path();
-        let lower_path = path.to_string_lossy().to_ascii_lowercase();
+        let path_lower = path.to_string_lossy().to_ascii_lowercase();
+        let file_lower = path_lower.rsplit('/').next().unwrap_or(&path_lower);
 
-        if lower_path.contains(".git/hooks/") || lower_path.ends_with(".git/hooks") {
-            return true;
+        let finding = |category: &'static str, severity: &'static str, rationale: &'static str| {
+            Some(TrustHandoffFinding {
+                path: path.to_path_buf(),
+                category,
+                severity,
+                rationale,
+            })
+        };
+
+        if path_lower.contains(".git/hooks/")
+            || path_lower.ends_with(".git/hooks")
+            || path_lower == ".git/config"
+            || path_lower.ends_with("/.git/config")
+        {
+            return finding(
+                "git_hook",
+                "critical",
+                "Git hooks/config execute automatically on subsequent host git commands",
+            );
         }
 
-        if let Some(file_name) = path.file_name().and_then(|n| n.to_str()) {
-            let lower_name = file_name.to_ascii_lowercase();
-            match lower_name.as_str() {
-                ".bashrc" | ".bash_profile" | ".bash_login" | ".profile" | ".zshrc"
-                | ".zprofile" | ".zshenv" | ".zlogin" | ".bash_logout" | ".zlogout" => return true,
-                "sitecustomize.py" | "usercustomize.py" => return true,
-                _ => {}
-            }
-            if lower_name.ends_with(".pth") {
-                return true;
-            }
+        if matches!(
+            file_lower,
+            ".bashrc"
+                | ".bash_profile"
+                | ".bash_login"
+                | ".profile"
+                | ".zshrc"
+                | ".zprofile"
+                | ".zshenv"
+                | ".zlogin"
+                | ".bash_logout"
+                | ".zlogout"
+                | "config.fish"
+        ) {
+            return finding(
+                "shell_rc",
+                "critical",
+                "Shell startup script executes automatically in future user terminals",
+            );
         }
 
-        lower_path.ends_with("/bin/activate")
-            || lower_path.ends_with("/bin/activate.sh")
-            || lower_path.ends_with("/bin/activate.csh")
-            || lower_path.ends_with("/bin/activate.fish")
-            || lower_path.ends_with("/scripts/activate.bat")
-            || lower_path.ends_with("/scripts/activate.ps1")
+        if matches!(file_lower, "sitecustomize.py" | "usercustomize.py")
+            || file_lower.ends_with(".pth")
+        {
+            return finding(
+                "python_hook",
+                "critical",
+                "Python site hook executes automatically on interpreter startup",
+            );
+        }
+
+        const ACTIVATE_SUFFIXES: &[&str] = &[
+            "/bin/activate",
+            "/bin/activate.sh",
+            "/bin/activate.csh",
+            "/bin/activate.fish",
+            "/scripts/activate.bat",
+            "/scripts/activate.ps1",
+        ];
+        if ACTIVATE_SUFFIXES.iter().any(|s| path_lower.ends_with(s)) {
+            return finding(
+                "venv_activate",
+                "critical",
+                "Virtualenv activation script executes automatically when entering env",
+            );
+        }
+
+        if path_lower.contains(".github/workflows/")
+            || file_lower == ".gitlab-ci.yml"
+            || file_lower == ".pre-commit-config.yaml"
+        {
+            return finding(
+                "ci_workflow",
+                "high",
+                "CI/pre-commit definition executes untrusted commands on commit or push",
+            );
+        }
+
+        if path_lower.ends_with(".vscode/tasks.json")
+            || path_lower.ends_with(".vscode/settings.json")
+            || file_lower == ".mcp.json"
+        {
+            return finding(
+                "ide_task",
+                "high",
+                "IDE or MCP config can auto-launch tasks or stdio servers outside sandbox",
+            );
+        }
+
+        if matches!(
+            file_lower,
+            "makefile"
+                | "gnumakefile"
+                | "package.json"
+                | "pyproject.toml"
+                | "setup.py"
+                | "build.rs"
+        ) {
+            return finding(
+                "build_script",
+                "high",
+                "Build/package manifest runs lifecycle hooks or build code on host",
+            );
+        }
+
+        if file_lower == "crontab"
+            || [
+                "/cron.d/",
+                "/cron.daily/",
+                "/cron.hourly/",
+                "/cron.weekly/",
+                "/cron.monthly/",
+                "/spool/cron/",
+            ]
+            .iter()
+            .any(|seg| path_lower.contains(seg))
+        {
+            return finding(
+                "scheduled_task",
+                "critical",
+                "Scheduled task definition persists execution beyond this turn",
+            );
+        }
+
+        None
     }
 }
 
@@ -150,6 +265,80 @@ pub struct StateDelta {
     pub stderr_truncated: bool,
     /// Exit status returned by the isolated action.
     pub exit_code: i32,
+}
+
+fn hash_bytes(hasher: &mut Sha256, bytes: &[u8]) {
+    hasher.update(&(bytes.len() as u64).to_le_bytes());
+    hasher.update(bytes);
+}
+
+impl StateDelta {
+    /// Collect structured post-turn trust-handoff findings across all filesystem mutations.
+    pub fn trust_handoff_findings(&self) -> Vec<TrustHandoffFinding> {
+        self.fs_mutations
+            .iter()
+            .filter_map(FsMutation::trust_handoff_finding)
+            .collect()
+    }
+
+    /// Deterministic, length-prefixed SHA-256 digest of the execution receipt (excluding wall-clock duration).
+    pub fn receipt_sha256(&self) -> String {
+        let mut hasher = Sha256::new();
+        hasher.update(b"dry-exec-receipt-v1");
+        hasher.update(&self.exit_code.to_le_bytes());
+        hasher.update(&(self.total_bytes_mutated as u64).to_le_bytes());
+        hasher.update(&(self.schema_breaches as u64).to_le_bytes());
+        hash_bytes(&mut hasher, &self.stdout);
+        hash_bytes(&mut hasher, &self.stderr);
+
+        hasher.update(&(self.memory_mutations.len() as u64).to_le_bytes());
+        for page in &self.memory_mutations {
+            hasher.update(&(page.page_index as u64).to_le_bytes());
+            hasher.update(&(page.deltas.len() as u64).to_le_bytes());
+            for d in &page.deltas {
+                hasher.update(&(d.offset as u64).to_le_bytes());
+                hash_bytes(&mut hasher, &d.original);
+                hash_bytes(&mut hasher, &d.mutated);
+            }
+        }
+
+        hasher.update(&(self.fs_mutations.len() as u64).to_le_bytes());
+        for m in &self.fs_mutations {
+            match m {
+                FsMutation::Created { path, mode, size } => {
+                    hasher.update(b"C");
+                    hash_bytes(&mut hasher, path.to_string_lossy().as_bytes());
+                    hasher.update(&mode.to_le_bytes());
+                    hasher.update(&size.to_le_bytes());
+                }
+                FsMutation::Modified { path, deltas, .. } => {
+                    hasher.update(b"M");
+                    hash_bytes(&mut hasher, path.to_string_lossy().as_bytes());
+                    hasher.update(&(deltas.len() as u64).to_le_bytes());
+                    for d in deltas {
+                        hasher.update(&(d.offset as u64).to_le_bytes());
+                        hash_bytes(&mut hasher, &d.original);
+                        hash_bytes(&mut hasher, &d.mutated);
+                    }
+                }
+                FsMutation::Deleted { path } => {
+                    hasher.update(b"D");
+                    hash_bytes(&mut hasher, path.to_string_lossy().as_bytes());
+                }
+            }
+        }
+
+        hasher.update(&(self.network_mutations.len() as u64).to_le_bytes());
+        for n in &self.network_mutations {
+            hash_bytes(&mut hasher, n.method.as_bytes());
+            hash_bytes(&mut hasher, n.url.as_bytes());
+            hash_bytes(&mut hasher, &n.request_body);
+            hasher.update(&n.response_status.to_le_bytes());
+            hash_bytes(&mut hasher, &n.response_body);
+        }
+
+        hex_encode(&hasher.finalize())
+    }
 }
 
 #[cfg(test)]

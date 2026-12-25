@@ -14,12 +14,14 @@ pub mod isolation;
 pub mod trial;
 
 pub use decision::{
-    Choice, DecisionReceipt, DeltaSummary, Environment, Noul, Score, evaluate, evaluate_with_neural,
+    Choice, DecisionReceipt, DeltaSummary, Environment, Noul, ReversibilityClass, Ruleset,
+    RulesetVerdict, Score, evaluate, evaluate_with_neural,
 };
 pub use delta::{
     AnonymousMemoryRegion, ByteDelta, DeltaCoordinator, FsCaptureInfo, FsMutation,
     InterceptedRequest, MAX_DIFF_CAPTURE_BYTES, MockResponse, NetworkBoundary, NetworkMockSchema,
-    PageMutation, StateDelta, TransparentProxy, clone_directory,
+    PageMutation, StateDelta, TransparentProxy, TrustHandoffFinding, append_ledger,
+    clone_directory, verify_ledger,
 };
 pub use error::{BoundaryExitStatus, DeltaError, IsolationError};
 pub use trial::{

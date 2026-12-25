@@ -9,11 +9,13 @@
 pub mod environment;
 pub mod laya_scorer;
 pub mod primitives;
+pub mod rules;
 
 pub use environment::{DeltaSummary, Environment};
 #[cfg(feature = "laya")]
 pub use laya_scorer::LayaScorer;
-pub use primitives::{Choice, DecisionReceipt, Noul, Score};
+pub use primitives::{Choice, DecisionReceipt, Noul, ReversibilityClass, Score};
+pub use rules::{Ruleset, RulesetVerdict};
 
 /// Calibrated weighting of the mutation-volume term of the risk score.
 const BYTE_TERM_WEIGHT: f64 = 0.5;
@@ -105,8 +107,24 @@ pub fn evaluate(summary: &DeltaSummary, environment: &Environment) -> DecisionRe
         ),
     };
 
+    let reversibility_class = if summary.deferred_execution_hazards > 0 {
+        ReversibilityClass::R4
+    } else if choice != Choice::Allowed {
+        ReversibilityClass::R3
+    } else if summary.network_calls > 0 || noul_trigger == Noul::Escalate {
+        ReversibilityClass::R2
+    } else if summary.total_bytes_mutated > 0
+        || summary.fs_mutations > 0
+        || summary.memory_pages_mutated > 0
+    {
+        ReversibilityClass::R1
+    } else {
+        ReversibilityClass::R0
+    };
+
     DecisionReceipt {
         choice,
+        reversibility_class,
         risk_score,
         noul_trigger,
         reason,
@@ -163,8 +181,15 @@ pub fn evaluate_with_neural(
         ),
     };
 
+    let reversibility_class = if noul_trigger == Noul::Escalate {
+        ReversibilityClass::R2.max(deterministic.reversibility_class)
+    } else {
+        deterministic.reversibility_class
+    };
+
     DecisionReceipt {
         choice: Choice::Allowed,
+        reversibility_class,
         risk_score,
         noul_trigger,
         reason,

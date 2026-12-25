@@ -80,18 +80,18 @@ impl NetworkMockSchema {
     }
 }
 
-fn normalize_host(host: &str) -> String {
-    let host = host.trim().trim_end_matches('.');
+pub fn normalize_host(host: &str) -> String {
+    let host = host.trim();
     let host = if let Some(end) = host.find(']') {
         &host[..=end]
     } else {
         host.split(':').next().unwrap_or(host)
     };
-    host.to_ascii_lowercase()
+    host.trim_end_matches('.').to_ascii_lowercase()
 }
 
 /// Extract the authority from an absolute `http(s)://` route, ignoring any userinfo or port.
-fn absolute_url_host(url: &str) -> Option<String> {
+pub fn absolute_url_host(url: &str) -> Option<String> {
     let rest = url
         .strip_prefix("http://")
         .or_else(|| url.strip_prefix("https://"))?;

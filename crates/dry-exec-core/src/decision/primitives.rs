@@ -78,11 +78,42 @@ impl Noul {
     }
 }
 
+/// Reversibility tier assigned to a state delta (R0 read-only .. R4 trust-handoff/irreversible).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Default)]
+pub enum ReversibilityClass {
+    /// Read-only; no filesystem, memory, or outbound mutations.
+    #[default]
+    R0,
+    /// Ephemeral local mutations within scratch space.
+    R1,
+    /// Outbound network activity or large/elevated mutations within ceilings.
+    R2,
+    /// Failed execution, refused route, or ceiling violation.
+    R3,
+    /// Post-turn trust-handoff hazard (git hooks, shell rc, CI, build scripts, cron).
+    R4,
+}
+
+impl ReversibilityClass {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::R0 => "R0",
+            Self::R1 => "R1",
+            Self::R2 => "R2",
+            Self::R3 => "R3",
+            Self::R4 => "R4",
+        }
+    }
+}
+
 /// Deterministic System-One decision receipt for a single state delta.
 #[derive(Debug, Clone, PartialEq)]
 pub struct DecisionReceipt {
     /// Categorical validation outcome.
     pub choice: Choice,
+
+    /// Reversibility tier (R0-R4).
+    pub reversibility_class: ReversibilityClass,
 
     /// Calibrated risk metric in `[0.0, 1.0]`.
     pub risk_score: Score,

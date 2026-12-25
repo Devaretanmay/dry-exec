@@ -1,5 +1,8 @@
 //! Ephemeral execution boundary and kernel isolation module.
 
+pub mod backend;
+pub use backend::{BackendRequest, LocalOsBackend, SandboxBackend};
+
 #[cfg(target_os = "linux")]
 pub mod landlock;
 #[cfg(target_os = "linux")]

@@ -10,4 +10,4 @@ echo "==> Building Linux verification container image: ${IMAGE_NAME}..."
 docker build -t "${IMAGE_NAME}" -f docker/Dockerfile.ci .
 
 echo "==> Image built. Run the verification suite inside the container:"
-echo "    docker run --rm --privileged ${IMAGE_NAME}"
+echo "    docker run --rm --privileged --cgroupns=host ${IMAGE_NAME}"

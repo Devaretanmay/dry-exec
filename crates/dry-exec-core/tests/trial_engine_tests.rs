@@ -1,6 +1,6 @@
 //! Integration and adversarial failure tests for `dry_exec_core::trial`.
 
-use dry_exec_core::decision::{Choice, DecisionReceipt, Noul, Score};
+use dry_exec_core::decision::{Choice, DecisionReceipt, Noul, ReversibilityClass, Score};
 use dry_exec_core::delta::{FsMutation, FsSnapshot};
 use dry_exec_core::trial::{
     CommitAuthorization, CommitFaultStage, CommitHook, DEFAULT_AUTO_COMMIT_THRESHOLD,
@@ -32,6 +32,7 @@ fn authorize_commit_enforces_decision_matrix() {
 
     let allowed_auto = DecisionReceipt {
         choice: Choice::Allowed,
+        reversibility_class: ReversibilityClass::R1,
         risk_score: Score::new(0.1),
         noul_trigger: Noul::AutoCommit,
         reason: "ok".into(),
@@ -40,6 +41,7 @@ fn authorize_commit_enforces_decision_matrix() {
 
     let allowed_escalate = DecisionReceipt {
         choice: Choice::Allowed,
+        reversibility_class: ReversibilityClass::R2,
         risk_score: Score::new(0.8),
         noul_trigger: Noul::Escalate,
         reason: "high risk".into(),
@@ -59,6 +61,7 @@ fn authorize_commit_enforces_decision_matrix() {
     for bad_choice in [Choice::Blocked, Choice::Violated] {
         let bad_receipt = DecisionReceipt {
             choice: bad_choice,
+            reversibility_class: ReversibilityClass::R3,
             risk_score: Score::new(0.9),
             noul_trigger: Noul::Escalate,
             reason: "bad".into(),

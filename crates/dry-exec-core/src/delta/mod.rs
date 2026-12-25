@@ -3,6 +3,7 @@
 pub mod clone;
 pub mod digest;
 pub mod fs;
+pub mod ledger;
 pub mod memory;
 pub mod network;
 pub mod types;
@@ -15,6 +16,7 @@ pub mod macos_fs;
 
 pub use clone::clone_directory;
 pub use fs::{FsSnapshot, InodeRecord, MAX_DIFF_CAPTURE_BYTES};
+pub use ledger::{append_ledger, json_escape, verify_ledger};
 pub use memory::{AnonymousMemoryRegion, PAGE_SIZE};
 #[cfg(target_os = "linux")]
 pub use memory::{clear_soft_dirty_bits, read_process_memory};
@@ -25,6 +27,7 @@ pub use network::{
 pub use pagemap::scan_dirty_pages;
 pub use types::{
     ByteDelta, FsCaptureInfo, FsMutation, InterceptedRequest, PageMutation, StateDelta,
+    TrustHandoffFinding,
 };
 
 #[cfg(target_os = "macos")]
