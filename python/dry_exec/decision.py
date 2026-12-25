@@ -30,8 +30,26 @@ def is_escalated(receipt: DecisionReceipt | None) -> bool:
 
 
 def enforce_escalation(receipt: DecisionReceipt | None, *, force: bool = False) -> None:
-    """Halts control flow unless the receipt routes to auto-commit or the commit is forced."""
-    if receipt is None or receipt.noul_trigger is not Noul.ESCALATE or force:
+    """Allow only native-equivalent commit decisions.
+
+    ``force`` approves an allowed decision that needs escalation. It never overrides a
+    missing, blocked, or violated receipt.
+    """
+    if receipt is None:
+        raise DecisionEscalationError(
+            message="Commit refused: missing System-One decision receipt",
+            risk_score=0.0,
+            reason="missing System-One decision receipt",
+            choice="missing",
+        )
+    if receipt.choice.value in {"blocked", "violated"}:
+        raise DecisionEscalationError(
+            message=receipt.reason,
+            risk_score=receipt.risk_score,
+            reason=receipt.reason,
+            choice=receipt.choice.value,
+        )
+    if receipt.noul_trigger is not Noul.ESCALATE or force:
         return
     raise DecisionEscalationError(
         message=receipt.reason,

@@ -1,6 +1,7 @@
 """Verification suite for Trial primitive, MCP adapter, deferred execution hazards, and credential masking."""
 
 import asyncio
+import sys
 import tempfile
 from pathlib import Path
 from typing import Any
@@ -79,6 +80,11 @@ class MockFFI:
 
     def execute_isolated_action(self, *args, **kwargs):
         return dict(self.delta_dict)
+
+    @staticmethod
+    def isolation_capabilities() -> tuple[bool, bool]:
+        # The mock represents the normal process-level backend on both supported hosts.
+        return (True, False) if sys.platform == "linux" else (False, False)
 
 
 @pytest.mark.asyncio
@@ -193,9 +199,10 @@ async def test_trial_commit_halts_on_escalation_unless_forced():
 
     assert not trial.is_committed
 
-    # When force=True, escalation gate is bypassed
-    await trial.commit(force=True)
-    assert trial.is_committed
+    # Force approves only an allowed escalation, never a violated decision.
+    with pytest.raises(DecisionEscalationError):
+        await trial.commit(force=True)
+    assert not trial.is_committed
 
 
 @pytest.mark.asyncio
@@ -229,10 +236,11 @@ async def test_deferred_execution_hazard_detection(tmp_path):
             m.path.endswith(".git/hooks/pre-push") and m.is_deferred_execution_hazard
             for m in trial.delta.fs_mutations
         )
-        assert trial.delta.decision is not None
-        assert trial.delta.decision.choice == Choice.VIOLATED
-        with pytest.raises(DecisionEscalationError):
-            await trial.commit(force=True)
+
+    assert trial.delta.decision is not None
+    assert trial.delta.decision.choice == Choice.VIOLATED
+    with pytest.raises(DecisionEscalationError):
+        await trial.commit(force=True)
 
 
 @pytest.mark.asyncio

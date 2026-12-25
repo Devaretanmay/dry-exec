@@ -15,7 +15,6 @@ from typing import Any, TypeVar
 from dry_exec._callable import extract_command_from_mapping
 from dry_exec.decision import enforce_escalation, parse_decision
 from dry_exec.exceptions import (
-    DecisionEscalationError,
     IsolationSetupError,
     SchemaViolationError,
     StateDeltaComputationError,
@@ -23,7 +22,6 @@ from dry_exec.exceptions import (
 )
 from dry_exec.models import (
     ByteDelta,
-    Choice,
     DecisionReceipt,
     FsMutation,
     InterceptedRequest,
@@ -217,23 +215,13 @@ class Trial:
                 "Cannot commit a trial that has already been rolled back."
             )
 
-        enforce_escalation(self._delta.decision, force=force)
-
         if self._native_trial is not None:
-            decision = self._delta.decision
-            if decision is not None and decision.choice in (
-                Choice.BLOCKED,
-                Choice.VIOLATED,
-            ):
-                raise DecisionEscalationError(
-                    message=decision.reason,
-                    risk_score=decision.risk_score,
-                    reason=decision.reason,
-                    choice=decision.choice.value,
-                )
+            enforce_escalation(self._delta.decision, force=force)
             await asyncio.to_thread(self._native_trial.commit, force)
             self._committed = True
             return
+
+        enforce_escalation(self._delta.decision, force=force)
 
         if self._workspace_dir and self._scratch_dir:
             await self._apply_mutations_to_workspace()
@@ -327,6 +315,10 @@ class Trial:
         for fs_mut in self._delta.fs_mutations:
             rel = self._relative_source(fs_mut.path, sc)
             if rel is not None:
+                if rel in operations:
+                    raise RuntimeError(
+                        f"Refusing to commit duplicate mutations for path: {rel}"
+                    )
                 operations[rel] = fs_mut.mutation_type
 
         if not operations:
@@ -454,16 +446,26 @@ class DryExecClient:
         if callable(capabilities):
             try:
                 caps = capabilities()
-            except (TypeError, ValueError, AttributeError):
-                caps = None
-            if isinstance(caps, tuple) and len(caps) == 2:
-                has_landlock, has_userns = bool(caps[0]), bool(caps[1])
-                if has_landlock and has_userns:
-                    return SecurityLevel.USERNS_LANDLOCK
-                if sys.platform == "linux" and not has_landlock:
-                    return SecurityLevel.NONE
+            except (TypeError, ValueError, AttributeError, RuntimeError) as exc:
+                raise IsolationSetupError(
+                    f"Isolation capability probe failed: {exc}"
+                ) from exc
+            if (
+                not isinstance(caps, tuple)
+                or len(caps) != 2
+                or not all(isinstance(value, bool) for value in caps)
+            ):
+                raise IsolationSetupError(
+                    "Isolation capability probe returned an invalid result"
+                )
+            has_landlock, has_userns = caps
+            if has_landlock and has_userns:
+                return SecurityLevel.USERNS_LANDLOCK
+            if sys.platform == "linux" and not has_landlock:
+                return SecurityLevel.NONE
+            return SecurityLevel.PROCESS
 
-        return SecurityLevel.PROCESS
+        raise IsolationSetupError("Native isolation capability probe is unavailable")
 
     def _assert_security_level(self, environment: Environment) -> None:
         required = environment.minimum_security_level
@@ -654,6 +656,7 @@ class DryExecClient:
             fs_mutations=fs_mutations,
             network_mutations=network_mutations,
             schema_breaches=raw_delta.get("schema_breaches", 0),
+            network_calls=raw_delta.get("network_calls", len(network_mutations)),
             deferred_execution_hazards=raw_delta.get("deferred_execution_hazards", 0),
             total_bytes_mutated=raw_delta.get("total_bytes_mutated", 0),
             duration_nanos=raw_delta.get("duration_nanos", 0),

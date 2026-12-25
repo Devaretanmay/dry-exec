@@ -123,7 +123,7 @@ impl SandboxBackend for LocalOsBackend {
             }
             let mut coordinator = DeltaCoordinator::new();
             coordinator
-                .snapshot_baseline(Some(&baseline.0))
+                .snapshot_baseline(&baseline.0)
                 .map_err(IsolationError::DeltaError)?;
 
             // Mount an empty private tmpfs separately so it never shadows the cloned workspace.

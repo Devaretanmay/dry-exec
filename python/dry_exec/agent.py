@@ -19,7 +19,7 @@ from dry_exec.exceptions import (
     SyscallBoundaryError,
 )
 from dry_exec.models import StateDelta
-from dry_exec.schemas import Action, Environment
+from dry_exec.schemas import DEFAULT_MEMORY_LIMIT_BYTES, Action, Environment
 
 LlmCaller = Callable[[str, list[dict[str, str]]], str | Awaitable[str]]
 
@@ -72,7 +72,7 @@ class Agent:
         self.environment = environment or Environment(
             name="ephemeral_agent_sandbox",
             allowed_mutation_targets={"*"},
-            memory_limit_bytes=64 * 1024 * 1024,
+            memory_limit_bytes=DEFAULT_MEMORY_LIMIT_BYTES,
         )
         self.client = client or DryExecClient()
         self.max_retries = max_retries

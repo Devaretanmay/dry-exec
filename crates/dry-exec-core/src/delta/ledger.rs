@@ -5,6 +5,7 @@
 //! Modifying, deleting, or reordering any line breaks [`verify_ledger`].
 
 use crate::delta::digest::{Sha256, hex_encode};
+use serde_json::Value;
 use std::fs::{File, OpenOptions};
 use std::io::{BufRead, BufReader, Seek, SeekFrom, Write};
 use std::os::unix::io::AsRawFd;
@@ -38,98 +39,21 @@ pub fn json_escape(input: &str) -> String {
     out
 }
 
-pub fn json_unescape(input: &str) -> Result<String, String> {
-    let mut out = String::with_capacity(input.len());
-    let mut chars = input.chars();
-    while let Some(ch) = chars.next() {
-        if ch != '\\' {
-            out.push(ch);
-            continue;
-        }
-        match chars.next() {
-            Some('"') => out.push('"'),
-            Some('\\') => out.push('\\'),
-            Some('/') => out.push('/'),
-            Some('b') => out.push('\u{0008}'),
-            Some('f') => out.push('\u{000c}'),
-            Some('n') => out.push('\n'),
-            Some('r') => out.push('\r'),
-            Some('t') => out.push('\t'),
-            Some('u') => {
-                let hex: String = chars.by_ref().take(4).collect();
-                if hex.len() != 4 {
-                    return Err("truncated \\u escape".to_string());
-                }
-                let code = u32::from_str_radix(&hex, 16)
-                    .map_err(|_| format!("invalid unicode escape \\u{hex}"))?;
-                out.push(char::from_u32(code).ok_or_else(|| "invalid unicode scalar".to_string())?);
-            }
-            Some(other) => return Err(format!("invalid escape \\{other}")),
-            None => return Err("trailing backslash".to_string()),
-        }
-    }
-    Ok(out)
-}
-
-fn find_key_value<'a>(line: &'a str, key: &str) -> Result<&'a str, String> {
-    let trimmed = line.trim();
-    if !trimmed.starts_with('{') || !trimmed.ends_with('}') {
-        return Err("ledger line is not a JSON object".to_string());
-    }
-    let needle = format!("\"{key}\"");
-    let mut pos = trimmed
-        .find(&needle)
-        .ok_or_else(|| format!("missing field '{key}'"))?
-        + needle.len();
-    let bytes = trimmed.as_bytes();
-    while pos < bytes.len() && bytes[pos].is_ascii_whitespace() {
-        pos += 1;
-    }
-    if bytes.get(pos) != Some(&b':') {
-        return Err(format!("missing colon after '{key}'"));
-    }
-    pos += 1;
-    while pos < bytes.len() && bytes[pos].is_ascii_whitespace() {
-        pos += 1;
-    }
-    Ok(&trimmed[pos..])
-}
-
 fn extract_u64(line: &str, key: &str) -> Result<u64, String> {
-    let rest = find_key_value(line, key)?;
-    let end = rest
-        .find(|c: char| !c.is_ascii_digit())
-        .unwrap_or(rest.len());
-    if end == 0 {
-        return Err(format!("invalid integer for '{key}'"));
-    }
-    let trailing = rest[end..].trim_start();
-    if !(trailing.starts_with(',') || trailing.starts_with('}')) {
-        return Err(format!("trailing characters after integer '{key}'"));
-    }
-    rest[..end]
-        .parse()
-        .map_err(|_| format!("invalid integer for '{key}'"))
+    let value: Value = serde_json::from_str(line).map_err(|e| format!("invalid JSON: {e}"))?;
+    value
+        .get(key)
+        .and_then(Value::as_u64)
+        .ok_or_else(|| format!("invalid integer for '{key}'"))
 }
 
 fn extract_str(line: &str, key: &str) -> Result<String, String> {
-    let rest = find_key_value(line, key)?;
-    let content = rest
-        .strip_prefix('"')
-        .ok_or_else(|| format!("expected string value for '{key}'"))?;
-    let bytes = content.as_bytes();
-    let mut i = 0;
-    while i < bytes.len() {
-        if bytes[i] == b'\\' {
-            i += 2;
-            continue;
-        }
-        if bytes[i] == b'"' {
-            return json_unescape(&content[..i]);
-        }
-        i += 1;
-    }
-    Err(format!("unterminated string field '{key}'"))
+    let value: Value = serde_json::from_str(line).map_err(|e| format!("invalid JSON: {e}"))?;
+    value
+        .get(key)
+        .and_then(Value::as_str)
+        .map(ToOwned::to_owned)
+        .ok_or_else(|| format!("invalid string for '{key}'"))
 }
 
 fn entry_hash(seq: u64, prev_hash: &str, receipt_sha256: &str, summary: &str) -> String {
@@ -270,10 +194,7 @@ mod tests {
         assert!(extract_u64(r#"{"seq":0abc,"x":1}"#, "seq").is_err());
         assert!(extract_u64("not json", "seq").is_err());
         assert_eq!(extract_u64(r#"{"seq" : 7 }"#, "seq").unwrap(), 7);
-        assert_eq!(
-            json_unescape(r"a\/b\bc\fd").unwrap(),
-            "a/b\u{0008}c\u{000c}d"
-        );
-        assert!(json_unescape(r"\u12").is_err());
+        assert!(extract_u64(r#"{"summary":"seq is 99","seq":7}"#, "seq").is_ok());
+        assert!(extract_u64(r#"{"seq":7.5}"#, "seq").is_err());
     }
 }

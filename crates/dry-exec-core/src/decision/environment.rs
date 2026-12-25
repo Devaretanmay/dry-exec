@@ -33,14 +33,6 @@ pub struct DeltaSummary {
     pub exit_code: i32,
 }
 
-impl DeltaSummary {
-    /// Projects a [`StateDelta`] onto its scalar summary (`O(1)` in memory pages and network calls;
-    /// counts persistent execution hook hazards across `fs_mutations`).
-    pub fn from_state_delta(delta: &StateDelta) -> Self {
-        Self::from(delta)
-    }
-}
-
 impl From<&StateDelta> for DeltaSummary {
     fn from(delta: &StateDelta) -> Self {
         let deferred_execution_hazards = delta
@@ -53,7 +45,7 @@ impl From<&StateDelta> for DeltaSummary {
             total_bytes_mutated: delta.total_bytes_mutated,
             memory_pages_mutated: delta.memory_mutations.len(),
             fs_mutations: delta.fs_mutations.len(),
-            network_calls: delta.network_mutations.len(),
+            network_calls: delta.network_calls.max(delta.network_mutations.len()),
             schema_breaches: delta.schema_breaches,
             deferred_execution_hazards,
             duration_nanos: delta.duration_nanos,

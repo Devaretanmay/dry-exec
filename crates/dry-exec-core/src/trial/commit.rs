@@ -155,7 +155,13 @@ pub(crate) fn apply_workspace_commit(
                 FsMutation::Created { .. } | FsMutation::Modified { .. } => PendingOp::Apply,
                 FsMutation::Deleted { .. } => PendingOp::Delete,
             };
-            ops.insert(rel, (op, mutation));
+            if ops.insert(rel.clone(), (op, mutation)).is_some() {
+                return Err(TrialError::CommitFailed {
+                    reason: format!("Duplicate filesystem mutations for path {}", rel.display()),
+                    recovery_needed: false,
+                    journal_path: None,
+                });
+            }
         }
     }
 

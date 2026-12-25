@@ -109,6 +109,7 @@ pub fn absolute_url_host(url: &str) -> Option<String> {
 pub struct NetworkBoundary {
     pub port: u16,
     pub schema: NetworkMockSchema,
+    pub max_captured_requests: usize,
 }
 
 /// Bind the schema-driven mock listener on loopback inside the calling network namespace.
@@ -121,6 +122,7 @@ pub struct TransparentProxy {
     port: u16,
     is_running: Arc<AtomicBool>,
     intercepted: Arc<Mutex<Vec<InterceptedRequest>>>,
+    network_calls: Arc<AtomicUsize>,
     schema_breaches: Arc<AtomicUsize>,
     active_connections: Arc<AtomicUsize>,
     server_thread: Option<JoinHandle<()>>,
@@ -144,12 +146,22 @@ impl TransparentProxy {
         listener: TcpListener,
         schema: NetworkMockSchema,
     ) -> Result<Self, DeltaError> {
+        Self::from_listener_with_limit(listener, schema, usize::MAX)
+    }
+
+    pub fn from_listener_with_limit(
+        listener: TcpListener,
+        schema: NetworkMockSchema,
+        max_captured_requests: usize,
+    ) -> Result<Self, DeltaError> {
         let port = listener.local_addr().map_err(DeltaError::IoError)?.port();
 
         let is_running = Arc::new(AtomicBool::new(true));
         let running_clone = is_running.clone();
         let intercepted = Arc::new(Mutex::new(Vec::new()));
         let intercepted_clone = intercepted.clone();
+        let network_calls = Arc::new(AtomicUsize::new(0));
+        let network_calls_clone = network_calls.clone();
         let schema_breaches = Arc::new(AtomicUsize::new(0));
         let schema_breaches_clone = schema_breaches.clone();
         let active_connections = Arc::new(AtomicUsize::new(0));
@@ -202,6 +214,7 @@ impl TransparentProxy {
                             }
                             let schema = schema.clone();
                             let intercepted = intercepted_clone.clone();
+                            let network_calls = network_calls_clone.clone();
                             let breaches = schema_breaches_clone.clone();
                             let active = active_connections_clone.clone();
                             let tls_cache = tls_cache.clone();
@@ -210,6 +223,8 @@ impl TransparentProxy {
                                     stream,
                                     &schema,
                                     &intercepted,
+                                    &network_calls,
+                                    max_captured_requests,
                                     &breaches,
                                     &tls_cache,
                                 );
@@ -230,6 +245,7 @@ impl TransparentProxy {
             port,
             is_running,
             intercepted,
+            network_calls,
             schema_breaches,
             active_connections,
             server_thread: Some(server_thread),
@@ -256,6 +272,10 @@ impl TransparentProxy {
     /// Count of routes refused outside the registered schema, as a scalar summary metric.
     pub fn schema_breaches(&self) -> usize {
         self.schema_breaches.load(Ordering::Relaxed)
+    }
+
+    pub fn network_calls(&self) -> usize {
+        self.network_calls.load(Ordering::Relaxed)
     }
 
     /// Number of connections currently being served.
@@ -411,17 +431,27 @@ fn parse_http_request(raw_request: &[u8]) -> Option<ParsedHttpRequest> {
     })
 }
 
-fn push_intercepted(intercepted: &Arc<Mutex<Vec<InterceptedRequest>>>, record: InterceptedRequest) {
-    intercepted
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .push(record);
+fn push_intercepted(
+    intercepted: &Arc<Mutex<Vec<InterceptedRequest>>>,
+    network_calls: &Arc<AtomicUsize>,
+    max_captured_requests: usize,
+    record: InterceptedRequest,
+) {
+    let call_number = network_calls.fetch_add(1, Ordering::Relaxed) + 1;
+    if call_number <= max_captured_requests.saturating_add(1) {
+        intercepted
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .push(record);
+    }
 }
 
 fn serve_schema_response<W: Write>(
     writer: &mut W,
     schema: &NetworkMockSchema,
     intercepted: &Arc<Mutex<Vec<InterceptedRequest>>>,
+    network_calls: &Arc<AtomicUsize>,
+    max_captured_requests: usize,
     schema_breaches: &Arc<AtomicUsize>,
     request: ParsedHttpRequest,
 ) {
@@ -432,6 +462,8 @@ fn serve_schema_response<W: Write>(
     // cannot race the ledger update.
     push_intercepted(
         intercepted,
+        network_calls,
+        max_captured_requests,
         InterceptedRequest {
             method: request.method,
             url: request.target,
@@ -584,11 +616,14 @@ fn cached_tls_config(host: &str, cache: &TlsConfigCache) -> Option<Arc<rustls::S
     Some(guard.entry(host.to_string()).or_insert(config).clone())
 }
 
+#[allow(clippy::too_many_arguments)]
 fn handle_tls_connection(
     stream: TcpStream,
     target: &str,
     schema: &NetworkMockSchema,
     intercepted: &Arc<Mutex<Vec<InterceptedRequest>>>,
+    network_calls: &Arc<AtomicUsize>,
+    max_captured_requests: usize,
     schema_breaches: &Arc<AtomicUsize>,
     tls_cache: &TlsConfigCache,
 ) {
@@ -612,7 +647,15 @@ fn handle_tls_connection(
     } else if !parsed.target.starts_with("https://") && !parsed.target.starts_with("http://") {
         parsed.target = format!("https://{host}/{}", parsed.target);
     }
-    serve_schema_response(&mut tls, schema, intercepted, schema_breaches, parsed);
+    serve_schema_response(
+        &mut tls,
+        schema,
+        intercepted,
+        network_calls,
+        max_captured_requests,
+        schema_breaches,
+        parsed,
+    );
 }
 
 /// Parse HTTP request, enforce schema boundaries, and return deterministic response.
@@ -620,6 +663,8 @@ fn handle_connection(
     mut stream: TcpStream,
     schema: &NetworkMockSchema,
     intercepted: &Arc<Mutex<Vec<InterceptedRequest>>>,
+    network_calls: &Arc<AtomicUsize>,
+    max_captured_requests: usize,
     schema_breaches: &Arc<AtomicUsize>,
     tls_cache: &TlsConfigCache,
 ) {
@@ -643,6 +688,8 @@ fn handle_connection(
             schema_breaches.fetch_add(1, Ordering::Relaxed);
             push_intercepted(
                 intercepted,
+                network_calls,
+                max_captured_requests,
                 InterceptedRequest {
                     method: parsed.method,
                     url: parsed.target,
@@ -666,6 +713,8 @@ fn handle_connection(
             &parsed.target,
             schema,
             intercepted,
+            network_calls,
+            max_captured_requests,
             schema_breaches,
             tls_cache,
         );
@@ -688,6 +737,8 @@ fn handle_connection(
         let body = b"{\"error\":\"Schema boundary breach: host not allowed\"}".to_vec();
         push_intercepted(
             intercepted,
+            network_calls,
+            max_captured_requests,
             InterceptedRequest {
                 method: parsed.method,
                 url: parsed.target,
@@ -701,7 +752,15 @@ fn handle_connection(
         return;
     }
 
-    serve_schema_response(&mut stream, schema, intercepted, schema_breaches, parsed);
+    serve_schema_response(
+        &mut stream,
+        schema,
+        intercepted,
+        network_calls,
+        max_captured_requests,
+        schema_breaches,
+        parsed,
+    );
 }
 
 #[cfg(test)]

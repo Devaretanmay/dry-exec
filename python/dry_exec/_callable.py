@@ -79,6 +79,41 @@ def extract_callable_source(fn: Callable[..., Any]) -> str:
     return ast.unparse(definition)
 
 
+def build_callable_script(
+    fn: Callable[..., Any],
+    args: tuple[Any, ...],
+    kwargs: Mapping[str, Any],
+    *,
+    result_file_name: str | None = None,
+) -> str:
+    """Build one isolated runner script for synchronous or asynchronous callables."""
+    args_repr, kwargs_repr = validate_literal_args(args, kwargs)
+    source = extract_callable_source(fn)
+    invocation = f"{fn.__name__}(*{args_repr}, **{kwargs_repr})"
+    is_async = inspect.iscoroutinefunction(fn)
+    if is_async:
+        invocation = f"await {invocation}"
+    if result_file_name is None:
+        body = f"{f'asyncio.run({invocation[6:]})' if is_async else invocation}\n"
+    else:
+        body = (
+            "async def _dex_entry():\n"
+            f"    res = {invocation}\n"
+            "    try:\n"
+            "        data = json.dumps(res)\n"
+            "    except (TypeError, ValueError):\n"
+            "        data = json.dumps(str(res))\n"
+            f'    with open({result_file_name!r}, "w") as f:\n'
+            "        f.write(data)\n\n"
+            'if __name__ == "__main__":\n'
+            "    asyncio.run(_dex_entry())\n"
+        )
+    imports = "import asyncio\n"
+    if result_file_name is not None:
+        imports += "import json\n"
+    return f"{imports}{source}\n\n{body}"
+
+
 def extract_command_from_mapping(container: Mapping[str, Any]) -> list[str] | None:
     """Extract an argv command list from an action payload or fallback kwargs mapping."""
     raw_command = container.get("command")

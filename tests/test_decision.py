@@ -41,7 +41,7 @@ def _escalated_delta() -> StateDelta:
         total_bytes_mutated=16,
         duration_nanos=42_000,
         decision=_receipt(
-            choice=Choice.VIOLATED,
+            choice=Choice.ALLOWED,
             risk_score=0.85,
             noul_trigger=Noul.ESCALATE,
             reason="Mutation volume 16 bytes exceeds calibrated ceiling 8 bytes",
@@ -108,10 +108,11 @@ def test_enforce_escalation_halts_and_carries_telemetry():
 
 
 def test_enforce_escalation_clears_on_force_or_auto_commit():
-    """Verify a forced commit and an auto-commit receipt both proceed."""
+    """Verify only allowed escalations can be explicitly approved."""
     enforce_escalation(_receipt(noul_trigger=Noul.ESCALATE), force=True)
     enforce_escalation(_receipt())
-    enforce_escalation(None)
+    with pytest.raises(DecisionEscalationError, match="missing System-One"):
+        enforce_escalation(None)
 
 
 def test_environment_exposes_calibrated_thresholds():

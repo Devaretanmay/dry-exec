@@ -7,6 +7,8 @@ from pydantic import BaseModel, ConfigDict, Field, field_validator
 
 from dry_exec.exceptions import SchemaViolationError
 
+DEFAULT_MEMORY_LIMIT_BYTES = 64 * 1024 * 1024
+
 
 class SecurityLevel(StrEnum):
     """Declared isolation strength, ordered from weakest to strongest.
@@ -103,7 +105,7 @@ class Environment(BaseModel):
         description="Schema-driven API routes permitted for network interception with deterministic responses",
     )
     memory_limit_bytes: int = Field(
-        default=64 * 1024 * 1024,
+        default=DEFAULT_MEMORY_LIMIT_BYTES,
         ge=0,
         description="Upper memory allocation boundary in bytes",
     )

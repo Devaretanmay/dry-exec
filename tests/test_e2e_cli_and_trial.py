@@ -205,6 +205,7 @@ def test_cli_mcp_proxy_mediates_and_logs(tmp_path: Path) -> None:
             str(rules),
             "--ledger",
             str(ledger),
+            "--allow-host-server",
             "--",
             sys.executable,
             str(server),

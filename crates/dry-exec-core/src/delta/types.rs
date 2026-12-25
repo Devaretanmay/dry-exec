@@ -189,22 +189,6 @@ impl FsMutation {
             );
         }
 
-        if matches!(
-            file_lower,
-            "makefile"
-                | "gnumakefile"
-                | "package.json"
-                | "pyproject.toml"
-                | "setup.py"
-                | "build.rs"
-        ) {
-            return finding(
-                "build_script",
-                "high",
-                "Build/package manifest runs lifecycle hooks or build code on host",
-            );
-        }
-
         if file_lower == "crontab"
             || [
                 "/cron.d/",
@@ -251,6 +235,8 @@ pub struct StateDelta {
     /// Count of intercepted routes the transparent proxy refused outside the registered schema.
     /// Precomputed here so the decision layer can route a categorical refusal from a scalar.
     pub schema_breaches: usize,
+    /// Total intercepted requests, including requests omitted from bounded capture storage.
+    pub network_calls: usize,
     /// Total count of mutated bytes across memory, filesystem, and intercepted network requests.
     pub total_bytes_mutated: usize,
     /// State delta computation duration in nanoseconds.
@@ -288,12 +274,18 @@ impl StateDelta {
         hasher.update(&self.exit_code.to_le_bytes());
         hasher.update(&(self.total_bytes_mutated as u64).to_le_bytes());
         hasher.update(&(self.schema_breaches as u64).to_le_bytes());
+        hasher.update(&(self.network_calls as u64).to_le_bytes());
         hash_bytes(&mut hasher, &self.stdout);
         hash_bytes(&mut hasher, &self.stderr);
+        hasher.update(&[
+            u8::from(self.stdout_truncated),
+            u8::from(self.stderr_truncated),
+        ]);
 
         hasher.update(&(self.memory_mutations.len() as u64).to_le_bytes());
         for page in &self.memory_mutations {
             hasher.update(&(page.page_index as u64).to_le_bytes());
+            hasher.update(&(page.page_address as u64).to_le_bytes());
             hasher.update(&(page.deltas.len() as u64).to_le_bytes());
             for d in &page.deltas {
                 hasher.update(&(d.offset as u64).to_le_bytes());
@@ -320,6 +312,25 @@ impl StateDelta {
                         hash_bytes(&mut hasher, &d.original);
                         hash_bytes(&mut hasher, &d.mutated);
                     }
+                    if let FsMutation::Modified { capture, .. } = m {
+                        hasher.update(&capture.original_size.to_le_bytes());
+                        hasher.update(&capture.mutated_size.to_le_bytes());
+                        hasher.update(&(capture.captured_original_bytes as u64).to_le_bytes());
+                        hasher.update(&(capture.captured_mutated_bytes as u64).to_le_bytes());
+                        hasher.update(&[
+                            u8::from(capture.truncated),
+                            u8::from(capture.capture_complete),
+                        ]);
+                        for digest in [capture.original_sha256, capture.mutated_sha256] {
+                            match digest {
+                                Some(value) => {
+                                    hasher.update(&[1]);
+                                    hasher.update(&value);
+                                }
+                                None => hasher.update(&[0]),
+                            }
+                        }
+                    }
                 }
                 FsMutation::Deleted { path } => {
                     hasher.update(b"D");
@@ -332,6 +343,13 @@ impl StateDelta {
         for n in &self.network_mutations {
             hash_bytes(&mut hasher, n.method.as_bytes());
             hash_bytes(&mut hasher, n.url.as_bytes());
+            let mut headers: Vec<_> = n.headers.iter().collect();
+            headers.sort_unstable_by(|left, right| left.0.cmp(right.0));
+            hasher.update(&(headers.len() as u64).to_le_bytes());
+            for (key, value) in headers {
+                hash_bytes(&mut hasher, key.as_bytes());
+                hash_bytes(&mut hasher, value.as_bytes());
+            }
             hash_bytes(&mut hasher, &n.request_body);
             hasher.update(&n.response_status.to_le_bytes());
             hash_bytes(&mut hasher, &n.response_body);
@@ -381,5 +399,39 @@ mod tests {
             size: 512,
         };
         assert!(!normal_mutation.is_deferred_execution_hazard());
+
+        let manifest_mutation = FsMutation::Modified {
+            path: PathBuf::from("pyproject.toml"),
+            deltas: vec![],
+            capture: FsCaptureInfo::default(),
+        };
+        assert!(!manifest_mutation.is_deferred_execution_hazard());
+    }
+
+    #[test]
+    fn receipt_hash_covers_headers_and_truncation() {
+        let mut delta = StateDelta {
+            network_mutations: vec![InterceptedRequest {
+                method: "GET".into(),
+                url: "/v1/data".into(),
+                headers: std::collections::HashMap::from([("Authorization".into(), "one".into())]),
+                request_body: Vec::new(),
+                response_status: 200,
+                response_body: b"ok".to_vec(),
+            }],
+            ..StateDelta::default()
+        };
+        let base = delta.receipt_sha256();
+
+        delta.network_mutations[0]
+            .headers
+            .insert("Authorization".into(), "two".into());
+        assert_ne!(base, delta.receipt_sha256());
+
+        delta.network_mutations[0]
+            .headers
+            .insert("Authorization".into(), "one".into());
+        delta.stdout_truncated = true;
+        assert_ne!(base, delta.receipt_sha256());
     }
 }

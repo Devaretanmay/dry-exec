@@ -216,7 +216,7 @@ fn test_assertion_b_state_delta_precision() {
     let mut coordinator = DeltaCoordinator::new();
     let temp_dir = tempfile::tempdir().expect("Failed to create temporary directory");
     coordinator
-        .snapshot_baseline(Some(temp_dir.path()))
+        .snapshot_baseline(temp_dir.path())
         .expect("Baseline snapshot failed");
 
     let raw_ptr = region.as_ptr() as usize;
@@ -361,7 +361,11 @@ fn test_assertion_e_network_boundary_interception() {
     );
 
     let port = TransparentProxy::reserve_loopback_port().expect("Failed to reserve proxy port");
-    let config = network_boundary_config(NetworkBoundary { port, schema });
+    let config = network_boundary_config(NetworkBoundary {
+        port,
+        schema,
+        max_captured_requests: 16,
+    });
 
     let mut coordinator = DeltaCoordinator::new();
     let request = b"POST /v1/charges HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Length: 2\r\n\r\n{}";

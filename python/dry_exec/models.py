@@ -150,6 +150,10 @@ class StateDelta(BaseModel):
         default=0,
         description="Intercepted routes the transparent proxy refused outside the schema",
     )
+    network_calls: int = Field(
+        default=0,
+        description="Total intercepted requests, including bounded-capture overflow",
+    )
     deferred_execution_hazards: int = Field(
         default=0,
         description="Count of detected persistent execution hook mutations",

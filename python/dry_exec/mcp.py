@@ -21,10 +21,9 @@ from pydantic import BaseModel, ConfigDict, Field
 
 from dry_exec._callable import (
     NonLiteralArgumentError,
+    build_callable_script,
     build_execute_action,
-    extract_callable_source,
     extract_command_from_mapping,
-    validate_literal_args,
     write_temp_script,
 )
 from dry_exec.client import DryExecClient
@@ -56,28 +55,12 @@ def _prepare_tool_script(
     result_file_name: str,
 ) -> str:
     """Serializes tool function into an isolated Python runner script."""
-    args_repr, kwargs_repr = validate_literal_args(args, kwargs)
-    cleaned_source = extract_callable_source(fn)
-
-    return f"""import sys, json, asyncio, inspect, os
-from pathlib import Path
-{cleaned_source}
-
-async def _dex_entry():
-    if inspect.iscoroutinefunction({fn.__name__}):
-        res = await {fn.__name__}(*{args_repr}, **{kwargs_repr})
-    else:
-        res = {fn.__name__}(*{args_repr}, **{kwargs_repr})
-    try:
-        data = json.dumps(res)
-    except (TypeError, ValueError):
-        data = json.dumps(str(res))
-    with open({result_file_name!r}, "w") as f:
-        f.write(data)
-
-if __name__ == "__main__":
-    asyncio.run(_dex_entry())
-"""
+    return build_callable_script(
+        fn,
+        args,
+        kwargs,
+        result_file_name=result_file_name,
+    )
 
 
 async def sandboxed_mcp_call(
@@ -115,6 +98,7 @@ async def sandboxed_mcp_call(
         raise
     except (TypeError, OSError) as error:
         # Built-in or C-extension functions lack inspectable Python source.
+        # NonLiteralArgumentError is handled above and must fail closed.
         command = extract_command_from_mapping(kwargs)
         if command is None:
             raise TypeError(

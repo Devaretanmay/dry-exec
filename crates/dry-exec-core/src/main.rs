@@ -1,17 +1,18 @@
 //! `dry-exec` CLI:
 //!   dry-exec run [--workspace <dir>] [--commit] [--force] [--rules <file>] [--ledger <file>] [--json] -- <cmd...>
 //!   dry-exec verify <ledger.jsonl>
-//!   dry-exec mcp-proxy [--workspace <dir>] [--rules <file>] [--ledger <file>] -- <server-cmd...>
+//!   dry-exec mcp-proxy [--workspace <dir>] [--rules <file>] [--ledger <file>] --allow-host-server -- <server-cmd...>
 
 use dry_exec_core::decision::{
     Choice, DeltaSummary, Noul, ReversibilityClass, Ruleset, RulesetVerdict, evaluate,
 };
-use dry_exec_core::delta::ledger::{hex_sha256, json_unescape};
+use dry_exec_core::delta::ledger::hex_sha256;
 use dry_exec_core::delta::{
     FsMutation, StateDelta, append_ledger, clone_directory, json_escape, verify_ledger,
 };
 use dry_exec_core::isolation::backend::create_exclusive_temp_dir;
 use dry_exec_core::isolation::{BackendRequest, LocalOsBackend, SandboxBackend};
+use serde_json::Value;
 use std::io::{BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitCode, Stdio};
@@ -37,7 +38,7 @@ fn print_usage() {
         "Usage:\n  \
          dry-exec run [--workspace <dir>] [--commit] [--force] [--rules <file>] [--ledger <file>] [--json] -- <cmd...>\n  \
          dry-exec verify <ledger.jsonl>\n  \
-         dry-exec mcp-proxy [--workspace <dir>] [--rules <file>] [--ledger <file>] -- <server-cmd...>"
+         dry-exec mcp-proxy [--workspace <dir>] [--rules <file>] [--ledger <file>] --allow-host-server -- <server-cmd...>"
     );
 }
 
@@ -124,6 +125,7 @@ struct CliOpts {
     rules_path: Option<PathBuf>,
     ledger_path: Option<PathBuf>,
     json_output: bool,
+    allow_host_server: bool,
     command: Vec<String>,
 }
 
@@ -138,6 +140,7 @@ fn parse_opts(
         rules_path: None,
         ledger_path: None,
         json_output: false,
+        allow_host_server: false,
         command: Vec::new(),
     };
     while let Some(arg) = args.next() {
@@ -163,6 +166,7 @@ fn parse_opts(
             "--commit" if allow_run_flags => opts.commit = true,
             "--force" if allow_run_flags => opts.force = true,
             "--json" if allow_run_flags => opts.json_output = true,
+            "--allow-host-server" if !allow_run_flags => opts.allow_host_server = true,
             "--" => {
                 opts.command.extend(args);
                 break;
@@ -362,161 +366,45 @@ fn cmd_run(opts: CliOpts) -> ExitCode {
     ExitCode::SUCCESS
 }
 
-/// Top-level fields extracted from a JSON-RPC message without substring hacks.
+/// Top-level fields extracted from a JSON-RPC message.
 #[derive(Debug, Default, PartialEq, Eq)]
 struct JsonRpcMeta {
     id_json: Option<String>,
     method: Option<String>,
-    all_strings: Vec<String>,
-}
-
-fn skip_ws(bytes: &[u8], i: &mut usize) {
-    while *i < bytes.len() && bytes[*i].is_ascii_whitespace() {
-        *i += 1;
-    }
-}
-
-fn scan_json_string(src: &str, i: &mut usize) -> Option<String> {
-    let bytes = src.as_bytes();
-    if bytes.get(*i) != Some(&b'"') {
-        return None;
-    }
-    *i += 1;
-    let start = *i;
-    while *i < bytes.len() {
-        if bytes[*i] == b'\\' {
-            *i += 2;
-            continue;
-        }
-        if bytes[*i] == b'"' {
-            let unescaped = json_unescape(&src[start..*i]).ok()?;
-            *i += 1;
-            return Some(unescaped);
-        }
-        *i += 1;
-    }
-    None
-}
-
-fn scan_json_value(src: &str, i: &mut usize, collect_strings: &mut Vec<String>) -> Option<String> {
-    let bytes = src.as_bytes();
-    skip_ws(bytes, i);
-    let start = *i;
-    match bytes.get(*i)? {
-        b'"' => {
-            let s = scan_json_string(src, i)?;
-            collect_strings.push(s);
-            Some(src[start..*i].to_string())
-        }
-        b'{' => {
-            *i += 1;
-            loop {
-                skip_ws(bytes, i);
-                if bytes.get(*i) == Some(&b'}') {
-                    *i += 1;
-                    break;
-                }
-                let _k = scan_json_string(src, i)?;
-                skip_ws(bytes, i);
-                if bytes.get(*i) != Some(&b':') {
-                    return None;
-                }
-                *i += 1;
-                scan_json_value(src, i, collect_strings)?;
-                skip_ws(bytes, i);
-                match bytes.get(*i) {
-                    Some(b',') => *i += 1,
-                    Some(b'}') => {
-                        *i += 1;
-                        break;
-                    }
-                    _ => return None,
-                }
-            }
-            Some(src[start..*i].to_string())
-        }
-        b'[' => {
-            *i += 1;
-            loop {
-                skip_ws(bytes, i);
-                if bytes.get(*i) == Some(&b']') {
-                    *i += 1;
-                    break;
-                }
-                scan_json_value(src, i, collect_strings)?;
-                skip_ws(bytes, i);
-                match bytes.get(*i) {
-                    Some(b',') => *i += 1,
-                    Some(b']') => {
-                        *i += 1;
-                        break;
-                    }
-                    _ => return None,
-                }
-            }
-            Some(src[start..*i].to_string())
-        }
-        _ => {
-            while *i < bytes.len()
-                && !matches!(bytes[*i], b',' | b'}' | b']' | b' ' | b'\t' | b'\r' | b'\n')
-            {
-                *i += 1;
-            }
-            let raw = &src[start..*i];
-            if raw.is_empty() {
-                return None;
-            }
-            if raw == "null" || raw == "true" || raw == "false" || raw.parse::<f64>().is_ok() {
-                Some(raw.to_string())
-            } else {
-                None
-            }
-        }
-    }
+    tool_text: Option<String>,
 }
 
 fn parse_json_rpc_meta(line: &str) -> Option<JsonRpcMeta> {
-    let bytes = line.as_bytes();
-    let mut i = 0;
-    skip_ws(bytes, &mut i);
-    if bytes.get(i) != Some(&b'{') {
-        return None;
+    let value: Value = serde_json::from_str(line).ok()?;
+    let object = value.as_object()?;
+    let mut meta = JsonRpcMeta {
+        id_json: object.get("id").map(Value::to_string),
+        method: object
+            .get("method")
+            .and_then(Value::as_str)
+            .map(str::to_owned),
+        tool_text: None,
+    };
+    if meta.method.as_deref() == Some("tools/call") {
+        let params = object.get("params")?.as_object()?;
+        let name = params.get("name").and_then(Value::as_str).unwrap_or("");
+        let arguments = params
+            .get("arguments")
+            .map(Value::to_string)
+            .unwrap_or_default();
+        meta.tool_text = Some(format!("{name}\n{arguments}"));
     }
-    i += 1;
-    let mut meta = JsonRpcMeta::default();
-    loop {
-        skip_ws(bytes, &mut i);
-        if bytes.get(i) == Some(&b'}') {
-            return Some(meta);
-        }
-        let key = scan_json_string(line, &mut i)?;
-        skip_ws(bytes, &mut i);
-        if bytes.get(i) != Some(&b':') {
-            return None;
-        }
-        i += 1;
-        let mut val_strings = Vec::new();
-        let raw_val = scan_json_value(line, &mut i, &mut val_strings)?;
-        match key.as_str() {
-            "id" => meta.id_json = Some(raw_val),
-            "method" => {
-                if let Some(m) = val_strings.first() {
-                    meta.method = Some(m.clone());
-                }
-            }
-            _ => meta.all_strings.extend(val_strings),
-        }
-        skip_ws(bytes, &mut i);
-        match bytes.get(i) {
-            Some(b',') => i += 1,
-            Some(b'}') => return Some(meta),
-            _ => return None,
-        }
-    }
+    Some(meta)
 }
 
 /// Stdio JSON-RPC MCP proxy mediating `tools/call` against rules and a hash-chained ledger.
 fn cmd_mcp_proxy(opts: CliOpts) -> ExitCode {
+    if !opts.allow_host_server {
+        eprintln!(
+            "error: mcp-proxy starts the MCP server on the host; pass --allow-host-server explicitly"
+        );
+        return ExitCode::from(2);
+    }
     let rules = match load_rules(opts.rules_path.as_deref()) {
         Ok(r) => r,
         Err(e) => {
@@ -560,8 +448,8 @@ fn cmd_mcp_proxy(opts: CliOpts) -> ExitCode {
         };
         let req_hash = hex_sha256(&[b"mcp-req", line.as_bytes()]);
         if meta.method.as_deref() == Some("tools/call") {
-            let decoded_text = meta.all_strings.join("\n");
-            if let RulesetVerdict::Deny { rule, reason } = rules.check_command(&decoded_text) {
+            let decoded_text = meta.tool_text.as_deref().unwrap_or("");
+            if let RulesetVerdict::Deny { rule, reason } = rules.check_command(decoded_text) {
                 if let Some(ledger) = opts.ledger_path.as_deref() {
                     let rule_hash = hex_sha256(&[b"rule", rule.as_bytes()]);
                     if let Err(e) = append_ledger(
@@ -673,7 +561,11 @@ mod tests {
         let meta = parse_json_rpc_meta(escaped).unwrap();
         assert_eq!(meta.id_json.as_deref(), Some(r#""a\"b""#));
         assert_eq!(meta.method.as_deref(), Some("tools/call"));
-        assert!(meta.all_strings.iter().any(|s| s == "rm -rf"));
+        assert!(
+            meta.tool_text
+                .as_deref()
+                .is_some_and(|s| s.contains("rm -rf"))
+        );
 
         let notif = r#"{"jsonrpc":"2.0","method":"notifications/initialized","params":{"id":42}}"#;
         let meta = parse_json_rpc_meta(notif).unwrap();

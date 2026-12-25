@@ -456,6 +456,10 @@ fn execute_isolated_action(
 
     validate_action_json(py, &action_json, allowed_targets.as_deref())?;
     validate_thresholds(decision_thresholds)?;
+    #[cfg(target_os = "linux")]
+    let max_network_calls = decision_thresholds
+        .map(|(_, max_calls, _)| max_calls)
+        .unwrap_or(dry_exec_core::trial::DEFAULT_MAX_NETWORK_CALLS);
     if let Some(argv) = command.as_ref()
         && argv.is_empty()
     {
@@ -543,7 +547,7 @@ fn execute_isolated_action(
                     BoundaryFailure::IsolationSetup(format!("Filesystem baseline clone error: {e}"))
                 })?;
                 coordinator
-                    .snapshot_baseline(Some(baseline.path()))
+                    .snapshot_baseline(baseline.path())
                     .map_err(|e| {
                         BoundaryFailure::DeltaComputation(format!(
                             "Filesystem baseline snapshot error: {e}"
@@ -562,7 +566,11 @@ fn execute_isolated_action(
                         "Network proxy initialization error: {e}"
                     ))
                 })?;
-                Some(NetworkBoundary { port, schema })
+                Some(NetworkBoundary {
+                    port,
+                    schema,
+                    max_captured_requests: max_network_calls,
+                })
             }
             None => None,
         };
@@ -944,6 +952,7 @@ fn delta_to_pydict(
     let dict = PyDict::new(py);
     dict.set_item("total_bytes_mutated", delta.total_bytes_mutated)?;
     dict.set_item("schema_breaches", delta.schema_breaches)?;
+    dict.set_item("network_calls", delta.network_calls)?;
     let hazard_count = delta
         .fs_mutations
         .iter()

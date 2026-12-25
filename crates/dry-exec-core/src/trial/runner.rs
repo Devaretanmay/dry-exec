@@ -19,8 +19,10 @@ impl TolerantTempDir {
     }
 
     fn path(&self) -> &Path {
-        // SAFETY invariant: `self.0` is always `Some` until `into_inner` or `Drop`.
-        self.0.as_ref().map(TempDir::path).unwrap_or(Path::new(""))
+        self.0
+            .as_ref()
+            .expect("temporary directory was taken before use")
+            .path()
     }
 
     fn into_inner(mut self) -> Option<TempDir> {
@@ -167,7 +169,7 @@ pub fn run_workspace_trial(config: &TrialConfig) -> Result<TrialHandle, TrialErr
     }
 
     let env = config.decision_environment();
-    let summary = crate::decision::DeltaSummary::from_state_delta(&delta);
+    let summary = crate::decision::DeltaSummary::from(&delta);
     let receipt = evaluate(&summary, &env);
     let Some(owned_root) = trial_root.into_inner() else {
         return Err(TrialError::IsolationSetup(
@@ -240,14 +242,14 @@ fn execute_isolated_on_platform(
     let mut coordinator = DeltaCoordinator::new();
     match existing_baseline {
         Some(path) => coordinator
-            .snapshot_baseline(Some(path))
+            .snapshot_baseline(path)
             .map_err(|e| TrialError::DeltaComputation(e.to_string()))?,
         None => coordinator.snapshot_empty(&scratch_canonical),
     }
     let proxy_port = if let Some(ref schema) = config.mock_endpoints {
         Some(
             coordinator
-                .start_network_proxy(schema.clone())
+                .start_network_proxy_with_limit(schema.clone(), config.max_network_calls)
                 .map_err(|e| {
                     TrialError::IsolationSetup(format!("Network proxy startup failed: {e}"))
                 })?,
@@ -404,7 +406,7 @@ fn execute_isolated_on_platform(
     let mut coordinator = DeltaCoordinator::new();
     match existing_baseline {
         Some(path) => coordinator
-            .snapshot_baseline(Some(path))
+            .snapshot_baseline(path)
             .map_err(|e| TrialError::DeltaComputation(e.to_string()))?,
         None => coordinator.snapshot_empty(scratch_dir),
     }
@@ -417,6 +419,7 @@ fn execute_isolated_on_platform(
             Some(NetworkBoundary {
                 port,
                 schema: schema.clone(),
+                max_captured_requests: config.max_network_calls,
             })
         }
         None => None,

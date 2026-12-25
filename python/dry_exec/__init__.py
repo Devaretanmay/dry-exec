@@ -10,9 +10,8 @@ from pathlib import Path
 from typing import Any, ParamSpec, overload
 
 from dry_exec._callable import (
+    build_callable_script,
     build_execute_action,
-    extract_callable_source,
-    validate_literal_args,
     write_temp_script,
 )
 from dry_exec._callable import (
@@ -48,7 +47,13 @@ from dry_exec.models import (
     PageMutation,
     StateDelta,
 )
-from dry_exec.schemas import Action, Environment, MockResponse, SecurityLevel
+from dry_exec.schemas import (
+    DEFAULT_MEMORY_LIMIT_BYTES,
+    Action,
+    Environment,
+    MockResponse,
+    SecurityLevel,
+)
 
 _P = ParamSpec("_P")
 
@@ -57,12 +62,7 @@ def _callable_command(
     fn: Callable[..., Any], args: tuple[Any, ...], kwargs: dict[str, Any]
 ) -> tuple[list[str], str]:
     """Create a short-lived Python worker script for isolated execution."""
-    args_repr, kwargs_repr = validate_literal_args(args, kwargs)
-    source = extract_callable_source(fn)
-    invocation = f"{fn.__name__}(*{args_repr}, **{kwargs_repr})"
-    if inspect.iscoroutinefunction(fn):
-        invocation = f"asyncio.run({invocation})"
-    script = f"import asyncio\n{source}\n\n{invocation}\n"
+    script = build_callable_script(fn, args, kwargs)
     path = write_temp_script(script, prefix="dry_exec_callable_")
     return [sys.executable, path], path
 
@@ -132,7 +132,7 @@ def dry_run(
     *,
     environment: Environment | None = None,
     allowed_targets: set[str] | None = None,
-    memory_limit_bytes: int = 64 * 1024 * 1024,
+    memory_limit_bytes: int = DEFAULT_MEMORY_LIMIT_BYTES,
     commit: bool = False,
     force: bool = False,
     workspace_dir: str | None = None,
@@ -146,7 +146,7 @@ def dry_run(
     *,
     environment: Environment | None = None,
     allowed_targets: set[str] | None = None,
-    memory_limit_bytes: int = 64 * 1024 * 1024,
+    memory_limit_bytes: int = DEFAULT_MEMORY_LIMIT_BYTES,
     commit: bool = False,
     force: bool = False,
     workspace_dir: str | None = None,
@@ -160,7 +160,7 @@ def dry_run(
     *,
     environment: Environment | None = None,
     allowed_targets: set[str] | None = None,
-    memory_limit_bytes: int = 64 * 1024 * 1024,
+    memory_limit_bytes: int = DEFAULT_MEMORY_LIMIT_BYTES,
     commit: bool = False,
     force: bool = False,
     workspace_dir: str | None = None,
@@ -173,7 +173,7 @@ def dry_run(
     *,
     environment: Environment | None = None,
     allowed_targets: set[str] | None = None,
-    memory_limit_bytes: int = 64 * 1024 * 1024,
+    memory_limit_bytes: int = DEFAULT_MEMORY_LIMIT_BYTES,
     commit: bool = False,
     force: bool = False,
     workspace_dir: str | None = None,

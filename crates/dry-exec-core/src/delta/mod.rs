@@ -50,10 +50,8 @@ impl DeltaCoordinator {
     }
 
     /// Snapshot baseline state prior to isolated process execution.
-    pub fn snapshot_baseline(&mut self, fs_root: Option<&Path>) -> Result<(), DeltaError> {
-        if let Some(root) = fs_root {
-            self.fs_snapshot = Some(FsSnapshot::capture(root)?);
-        }
+    pub fn snapshot_baseline(&mut self, fs_root: &Path) -> Result<(), DeltaError> {
+        self.fs_snapshot = Some(FsSnapshot::capture(fs_root)?);
         Ok(())
     }
 
@@ -71,6 +69,21 @@ impl DeltaCoordinator {
     /// [`DeltaCoordinator::set_network_proxy`].
     pub fn start_network_proxy(&mut self, schema: NetworkMockSchema) -> Result<u16, DeltaError> {
         let proxy = TransparentProxy::start(schema)?;
+        let port = proxy.port();
+        self.network_proxy = Some(proxy);
+        Ok(port)
+    }
+
+    pub fn start_network_proxy_with_limit(
+        &mut self,
+        schema: NetworkMockSchema,
+        max_captured_requests: usize,
+    ) -> Result<u16, DeltaError> {
+        let proxy = TransparentProxy::from_listener_with_limit(
+            bind_loopback_listener(0)?,
+            schema,
+            max_captured_requests,
+        )?;
         let port = proxy.port();
         self.network_proxy = Some(proxy);
         Ok(port)
@@ -206,9 +219,13 @@ impl DeltaCoordinator {
         fs_mutations: Vec<FsMutation>,
         start: Instant,
     ) -> StateDelta {
-        let (network_mutations, schema_breaches) = match self.network_proxy {
-            Some(ref proxy) => (proxy.drain_intercepted(), proxy.schema_breaches()),
-            None => (Vec::new(), 0),
+        let (network_mutations, schema_breaches, network_calls) = match self.network_proxy {
+            Some(ref proxy) => (
+                proxy.drain_intercepted(),
+                proxy.schema_breaches(),
+                proxy.network_calls(),
+            ),
+            None => (Vec::new(), 0, 0),
         };
 
         let mut total_bytes = 0usize;
@@ -248,6 +265,7 @@ impl DeltaCoordinator {
             fs_mutations,
             network_mutations,
             schema_breaches,
+            network_calls,
             total_bytes_mutated: total_bytes,
             duration_nanos: start.elapsed().as_nanos() as u64,
             stdout: Vec::new(),
